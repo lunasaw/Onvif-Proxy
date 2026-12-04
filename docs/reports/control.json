@@ -1,0 +1,6 @@
+{
+  "deviceUtc": true,
+  "ptzStateAndStop": true,
+  "presetLifecycle": true,
+  "pullPointLifecycle": true
+}

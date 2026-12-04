@@ -1,0 +1,416 @@
+package io.github.lunasaw.onvif.server;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import org.w3c.dom.Element;
+import org.xml.sax.SAXException;
+
+import java.io.IOException;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.MulticastSocket;
+import java.net.NetworkInterface;
+import java.net.SocketException;
+import java.net.URI;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeParseException;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+
+import static io.github.lunasaw.onvif.server.OnvifWire.*;
+
+/** Isolated Media1 camera fixture. Video is supplied by caller-managed RTSP sources. */
+public final class OnvifServer implements AutoCloseable {
+    private static final String DEVICE_PATH = "/onvif/device_service";
+    private static final String MEDIA_PATH = "/onvif/media_service";
+    private static final String PTZ_PATH = "/onvif/ptz_service";
+    private static final String GROUP = "239.255.255.250";
+    private static final int MULTICAST_PORT = 3702;
+    private static final Set<String> METHODS =
+        Set.of("GetDeviceInformation", "GetServices", "GetCapabilities", "GetSystemDateAndTime", "GetProfiles", "GetStreamUri",
+            "GetServiceCapabilities", "GetConfigurations", "GetConfiguration", "GetConfigurationOptions", "GetNodes", "GetNode",
+            "GetStatus", "AbsoluteMove", "RelativeMove", "ContinuousMove", "Stop", "GetPresets", "SetPreset", "GotoPreset",
+            "RemovePreset", "GetEventProperties", "CreatePullPointSubscription", "PullMessages", "Renew", "Unsubscribe", "SetSynchronizationPoint",
+            "GetRecordings", "GetRecordingConfiguration", "GetReplayUri");
+
+    public record Config(String bind, int httpPort, int discoveryPort, URI mainRtsp, URI subRtsp,
+                         String cameraName, String username, String password, boolean multicast, URI replayRtsp) {
+        public Config(String bind, int httpPort, int discoveryPort, URI mainRtsp, URI subRtsp,
+                      String cameraName, String username, String password, boolean multicast) {
+            this(bind, httpPort, discoveryPort, mainRtsp, subRtsp, cameraName, username, password, multicast, null);
+        }
+
+        public Config {
+            localAddress(bind);
+            if (!validPort(httpPort) || !validPort(discoveryPort)) throw new IllegalArgumentException("Invalid listener port");
+            source(mainRtsp, bind);
+            source(subRtsp, bind);
+            if (replayRtsp != null) source(replayRtsp, bind);
+            if (cameraName == null || cameraName.isBlank() || cameraName.length() > 80 || cameraName.chars().anyMatch(c -> c < 32))
+                throw new IllegalArgumentException("Camera name must contain 1 to 80 printable characters");
+            if ((username == null) != (password == null) || (username != null
+                    && (username.isBlank() || password.isBlank() || username.length() > 128 || password.length() > 256)))
+                throw new IllegalArgumentException("A bounded username and password must both be configured");
+            if (multicast && (bind.startsWith("127.") || (discoveryPort != 0 && discoveryPort != MULTICAST_PORT)))
+                throw new IllegalArgumentException("Multicast requires an isolated private interface and UDP 3702");
+        }
+
+        @Override public String toString() { return "ONVIF camera server configuration (credentials and source URLs redacted)"; }
+    }
+
+    private final Config config;
+    private final Consumer<String> events;
+    private final HttpServer http;
+    private final DatagramSocket discovery;
+    private final ThreadPoolExecutor workers;
+    private final Thread listener;
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private final String cameraId = UUID.randomUUID().toString();
+    private final String address;
+    private final OnvifPtz ptz = new OnvifPtz();
+    private final OnvifEvents notification;
+    private final OnvifReplay replay;
+    private final Map<String, Long> nonces = new HashMap<>();
+
+    private OnvifServer(Config config, Consumer<String> events) throws IOException {
+        this.config = config;
+        this.events = events;
+        InetAddress ip = localAddress(config.bind());
+        this.http = HttpServer.create(new InetSocketAddress(ip, config.httpPort()), 64);
+        this.address = "http://" + config.bind() + ":" + http.getAddress().getPort();
+        this.notification = new OnvifEvents(address);
+        this.replay = new OnvifReplay(config.replayRtsp(), address + DEVICE_PATH);
+        try {
+            this.discovery = openDiscovery(config, ip);
+        } catch (IOException | RuntimeException ex) {
+            http.stop(0);
+            throw ex;
+        }
+        this.workers = new ThreadPoolExecutor(8, 8, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(64),
+            task -> daemon(task, "onvif-lab-http"));
+        http.setExecutor(workers);
+        http.createContext(DEVICE_PATH, this::handle);
+        http.createContext(MEDIA_PATH, this::handle);
+        http.createContext(PTZ_PATH, this::handle);
+        http.createContext(OnvifEvents.PATH, this::handle);
+        if (replay.enabled()) {
+            http.createContext(OnvifReplay.RECORDING_PATH, this::handle);
+            http.createContext(OnvifReplay.REPLAY_PATH, this::handle);
+        }
+        listener = daemon(this::listen, "onvif-lab-discovery");
+    }
+
+    public static OnvifServer start(Config config, Consumer<String> events) throws IOException {
+        OnvifServer server = new OnvifServer(Objects.requireNonNull(config), Objects.requireNonNull(events));
+        try {
+            server.http.start();
+            server.listener.start();
+            return server;
+        } catch (RuntimeException ex) {
+            server.close();
+            throw ex;
+        }
+    }
+
+    public URI endpoint() { return URI.create(address + DEVICE_PATH); }
+    public String discoveryHost() { return config.multicast() ? GROUP : config.bind(); }
+    public int discoveryPort() { return discovery.getLocalPort(); }
+
+    private static DatagramSocket openDiscovery(Config config, InetAddress ip) throws IOException {
+        if (!config.multicast()) return new DatagramSocket(new InetSocketAddress(ip, config.discoveryPort()));
+        var network = NetworkInterface.getByInetAddress(ip);
+        if (network == null || !network.isUp()) throw new SocketException("Explicit multicast interface unavailable");
+        var socket = new MulticastSocket(null);
+        try {
+            socket.setReuseAddress(true);
+            socket.bind(new InetSocketAddress(InetAddress.getByName(GROUP), MULTICAST_PORT));
+            socket.setNetworkInterface(network);
+            socket.setTimeToLive(1);
+            socket.joinGroup(new InetSocketAddress(GROUP, MULTICAST_PORT), network);
+            return socket;
+        } catch (IOException | RuntimeException ex) {
+            socket.close();
+            throw ex;
+        }
+    }
+
+    private void handle(HttpExchange exchange) throws IOException {
+        try (exchange) {
+            String path = exchange.getRequestURI().getPath();
+            if (!(DEVICE_PATH.equals(path) || MEDIA_PATH.equals(path) || PTZ_PATH.equals(path) || OnvifEvents.acceptsPath(path) || replay.acceptsPath(path))) {
+                exchange.sendResponseHeaders(404, -1);
+                return;
+            }
+            if (!"POST".equals(exchange.getRequestMethod())) {
+                exchange.sendResponseHeaders(405, -1);
+                return;
+            }
+            String operationName = "Invalid";
+            Reply reply;
+            try {
+                byte[] request = exchange.getRequestBody().readNBytes(MAX_XML + 1);
+                if (request.length > MAX_XML) {
+                    reply = fault(413, "Request too large");
+                } else {
+                    Element root = parse(request);
+                    Element op = operation(root);
+                    if (op == null) {
+                        reply = fault(400, "Invalid SOAP envelope");
+                    } else {
+                        operationName = METHODS.contains(op.getLocalName()) ? op.getLocalName() : "Unsupported";
+                        boolean readableClock = DEVICE_PATH.equals(path) && tag(op, DEVICE, "GetSystemDateAndTime");
+                        reply = readableClock || authentic(root) ? dispatch(path, op) : fault(401, "NotAuthorized");
+                    }
+                }
+            } catch (IOException | SAXException ex) {
+                reply = fault(400, "Invalid SOAP request");
+            }
+            emit("{\"event\":\"soap\",\"operation\":" + json(operationName) + ",\"success\":" + (reply.status() == 200)
+                + ",\"status\":" + reply.status() + "}");
+            byte[] payload = xml(envelope(reply.body()));
+            exchange.getResponseHeaders().set("Content-Type", "application/soap+xml; charset=utf-8");
+            exchange.getResponseHeaders().set("Cache-Control", "no-store");
+            exchange.sendResponseHeaders(reply.status(), payload.length);
+            exchange.getResponseBody().write(payload);
+        }
+    }
+
+    private Reply dispatch(String path, Element op) {
+        if (PTZ_PATH.equals(path)) return ptz.dispatch(op);
+        if (OnvifEvents.acceptsPath(path)) return notification.dispatch(path, op);
+        if (replay.acceptsPath(path)) return replay.dispatch(path, op);
+        if (DEVICE_PATH.equals(path)) {
+            if (tag(op, DEVICE, "GetSystemDateAndTime")) return success(systemDateAndTime());
+            if (tag(op, DEVICE, "GetDeviceInformation")) return success(
+                "<tds:GetDeviceInformationResponse>" + element("tds:Manufacturer", "Voglander Lab")
+                    + element("tds:Model", config.cameraName()) + element("tds:FirmwareVersion", "1.0")
+                    + element("tds:SerialNumber", cameraId.substring(cameraId.length() - 12))
+                    + element("tds:HardwareId", "ONVIF-MEDIA1-LAB") + "</tds:GetDeviceInformationResponse>");
+            if (tag(op, DEVICE, "GetServices")) return success(
+                "<tds:GetServicesResponse>" + service(DEVICE, DEVICE_PATH) + service(MEDIA, MEDIA_PATH) + service(PTZ, PTZ_PATH)
+                    + service(EVENTS, OnvifEvents.PATH) + (replay.enabled()
+                        ? service(RECORDING, OnvifReplay.RECORDING_PATH) + service(REPLAY, OnvifReplay.REPLAY_PATH) : "")
+                    + "</tds:GetServicesResponse>");
+            if (tag(op, DEVICE, "GetCapabilities")) return success(capabilities(op));
+        }
+        if (MEDIA_PATH.equals(path)) {
+            if (tag(op, MEDIA, "GetProfiles")) return success("<trt:GetProfilesResponse>"
+                + profile("main", "Main", 640, 360, 15) + profile("sub", "Sub", 320, 180, 10) + "</trt:GetProfilesResponse>");
+            if (tag(op, MEDIA, "GetStreamUri")) {
+                URI uri = switch (value(op, MEDIA, "ProfileToken")) {
+                    case "main" -> config.mainRtsp();
+                    case "sub" -> config.subRtsp();
+                    default -> null;
+                };
+                if (uri == null) return fault(400, "Unknown profile");
+                return success("<trt:GetStreamUriResponse><trt:MediaUri>" + element("tt:Uri", uri.toASCIIString())
+                    + "<tt:InvalidAfterConnect>false</tt:InvalidAfterConnect><tt:InvalidAfterReboot>false</tt:InvalidAfterReboot>"
+                    + "<tt:Timeout>PT60S</tt:Timeout></trt:MediaUri></trt:GetStreamUriResponse>");
+            }
+        }
+        return fault(400, "Operation not supported by this lab");
+    }
+
+    private String capabilities(Element op) {
+        String category = value(op, DEVICE, "Category");
+        boolean all = category.isBlank() || "All".equals(category);
+        StringBuilder body = new StringBuilder("<tds:GetCapabilitiesResponse><tds:Capabilities>");
+        if (all || "Device".equals(category)) {
+            body.append("<tt:Device>").append(element("tt:XAddr", address + DEVICE_PATH)).append("</tt:Device>");
+        }
+        if (all || "Events".equals(category)) {
+            body.append("<tt:Events>").append(element("tt:XAddr", address + OnvifEvents.PATH))
+                .append("<tt:WSSubscriptionPolicySupport>false</tt:WSSubscriptionPolicySupport>"
+                    + "<tt:WSPullPointSupport>true</tt:WSPullPointSupport><tt:WSPausableSubscriptionManagerInterfaceSupport>false"
+                    + "</tt:WSPausableSubscriptionManagerInterfaceSupport></tt:Events>");
+        }
+        if (all || "Media".equals(category)) {
+            body.append("<tt:Media>").append(element("tt:XAddr", address + MEDIA_PATH)).append("</tt:Media>");
+        }
+        if (all || "PTZ".equals(category)) {
+            body.append("<tt:PTZ>").append(element("tt:XAddr", address + PTZ_PATH)).append("</tt:PTZ>");
+        }
+        if (all && replay.enabled()) {
+            body.append("<tt:Extension><tt:Recording>").append(element("tt:XAddr", address + OnvifReplay.RECORDING_PATH))
+                .append("<tt:ReceiverSource>false</tt:ReceiverSource><tt:MediaProfileSource>false</tt:MediaProfileSource>"
+                    + "<tt:DynamicRecordings>false</tt:DynamicRecordings><tt:DynamicTracks>false</tt:DynamicTracks>"
+                    + "<tt:MaxStringLength>128</tt:MaxStringLength></tt:Recording><tt:Replay>")
+                .append(element("tt:XAddr", address + OnvifReplay.REPLAY_PATH)).append("</tt:Replay></tt:Extension>");
+        }
+        return body.append("</tds:Capabilities></tds:GetCapabilitiesResponse>").toString();
+    }
+
+    private static String systemDateAndTime() {
+        var now = Instant.now().atOffset(ZoneOffset.UTC);
+        return "<tds:GetSystemDateAndTimeResponse><tds:SystemDateAndTime>"
+            + "<tt:DateTimeType>Manual</tt:DateTimeType><tt:DaylightSavings>false</tt:DaylightSavings>"
+            + "<tt:TimeZone><tt:TZ>UTC0</tt:TZ></tt:TimeZone><tt:UTCDateTime><tt:Time>"
+            + element("tt:Hour", Integer.toString(now.getHour())) + element("tt:Minute", Integer.toString(now.getMinute()))
+            + element("tt:Second", Integer.toString(now.getSecond())) + "</tt:Time><tt:Date>"
+            + element("tt:Year", Integer.toString(now.getYear())) + element("tt:Month", Integer.toString(now.getMonthValue()))
+            + element("tt:Day", Integer.toString(now.getDayOfMonth()))
+            + "</tt:Date></tt:UTCDateTime></tds:SystemDateAndTime></tds:GetSystemDateAndTimeResponse>";
+    }
+
+    private String service(String namespace, String path) {
+        return "<tds:Service>" + element("tds:Namespace", namespace) + element("tds:XAddr", address + path)
+            + "<tds:Version><tt:Major>2</tt:Major><tt:Minor>0</tt:Minor></tds:Version></tds:Service>";
+    }
+
+    private static String profile(String token, String name, int width, int height, int fps) {
+        return "<trt:Profiles token=\"" + token + "\" fixed=\"true\">" + element("tt:Name", name)
+            + "<tt:VideoEncoderConfiguration token=\"encoder-" + token + "\">"
+            + element("tt:Name", name + " H.264") + "<tt:UseCount>1</tt:UseCount><tt:Encoding>H264</tt:Encoding>"
+            + "<tt:Resolution><tt:Width>" + width + "</tt:Width><tt:Height>" + height + "</tt:Height></tt:Resolution>"
+            + "<tt:Quality>5</tt:Quality><tt:RateControl><tt:FrameRateLimit>" + fps + "</tt:FrameRateLimit>"
+            + "<tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>768</tt:BitrateLimit></tt:RateControl>"
+            + "<tt:H264><tt:GovLength>" + fps + "</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264>"
+            + "<tt:Multicast><tt:Address><tt:Type>IPv4</tt:Type><tt:IPv4Address>0.0.0.0</tt:IPv4Address></tt:Address>"
+            + "<tt:Port>0</tt:Port><tt:TTL>1</tt:TTL><tt:AutoStart>false</tt:AutoStart></tt:Multicast>"
+            + "<tt:SessionTimeout>PT60S</tt:SessionTimeout></tt:VideoEncoderConfiguration>"
+            + OnvifPtz.configuration("tt:PTZConfiguration") + "</trt:Profiles>";
+    }
+
+    private boolean authentic(Element root) {
+        if (config.username() == null) return true;
+        var token = child(child(child(root, S, "Header"), WSSE, "Security"), WSSE, "UsernameToken");
+        if (!equal(value(token, WSSE, "Username"), config.username())) return false;
+        Element password = child(token, WSSE, "Password");
+        if (password == null || !DIGEST.equals(password.getAttribute("Type"))) return false;
+        String created = value(token, WSU, "Created");
+        String encoded = value(token, WSSE, "Nonce");
+        if (encoded.length() > 120) return false;
+        try {
+            byte[] nonce = Base64.getDecoder().decode(encoded);
+            Instant now = Instant.now(), stamp = Instant.parse(created);
+            if (nonce.length < 12 || nonce.length > 64 || stamp.isBefore(now.minusSeconds(120)) || stamp.isAfter(now.plusSeconds(120))
+                    || !equal(password.getTextContent(), passwordDigest(nonce, created, config.password()))) return false;
+            String canonicalNonce = Base64.getEncoder().encodeToString(nonce);
+            synchronized (nonces) {
+                long current = System.nanoTime();
+                nonces.entrySet().removeIf(entry -> current - entry.getValue() >= 0);
+                if (nonces.size() >= 2048 || nonces.containsKey(canonicalNonce)) return false;
+                nonces.put(canonicalNonce, current + Duration.ofMinutes(4).toNanos());
+                return true;
+            }
+        } catch (IllegalArgumentException | DateTimeParseException ex) {
+            return false;
+        }
+    }
+
+    private void listen() {
+        byte[] buffer = new byte[8193];
+        while (!closed.get()) {
+            DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+            try {
+                discovery.receive(packet);
+                if (packet.getLength() > 8192 || !(packet.getAddress() instanceof Inet4Address)) continue;
+                localAddress(packet.getAddress().getHostAddress());
+                byte[] reply = probe(Arrays.copyOf(buffer, packet.getLength()));
+                if (reply == null) continue;
+                discovery.send(new DatagramPacket(reply, reply.length, packet.getSocketAddress()));
+                emit("{\"event\":\"discovery\",\"operation\":\"ProbeMatches\",\"success\":true}");
+            } catch (SocketException ex) {
+                if (!closed.get()) emit("{\"event\":\"error\",\"operation\":\"DiscoveryListener\",\"success\":false}");
+                return;
+            } catch (IOException | SAXException | IllegalArgumentException ignored) {
+                // Invalid probes are intentionally ignored, including off-boundary source addresses.
+            }
+        }
+    }
+
+    private byte[] probe(byte[] payload) throws IOException, SAXException {
+        Element root = parse(payload);
+        Element probe = operation(root);
+        String ns = probe == null ? "" : probe.getNamespaceURI();
+        if (!(DISCOVERY.equals(ns) || DISCOVERY11.equals(ns)) || !tag(probe, ns, "Probe")) return null;
+        String addressing = DISCOVERY.equals(ns) ? WSA : WSA10;
+        Element header = child(root, S, "Header");
+        String requestId = value(header, addressing, "MessageID");
+        if (requestId.isBlank() || requestId.length() > 128 || !(ns + "/Probe").equals(value(header, addressing, "Action"))) return null;
+        if (!value(probe, ns, "Scopes").isBlank()) return null; // This fixture does not advertise scope matching.
+        String types = value(probe, ns, "Types").strip();
+        if (!types.isEmpty() && Arrays.stream(types.split("\\s+")).noneMatch(t ->
+                t.equals("Device") || t.endsWith(":Device") || t.equals("NetworkVideoTransmitter") || t.endsWith(":NetworkVideoTransmitter"))) return null;
+        return xml("<s:Envelope xmlns:s=\"" + S + "\" xmlns:a=\"" + addressing + "\" xmlns:d=\"" + ns
+            + "\" xmlns:dn=\"http://www.onvif.org/ver10/network/wsdl\"><s:Header>"
+            + element("a:MessageID", "urn:uuid:" + UUID.randomUUID()) + element("a:RelatesTo", requestId)
+            + element("a:Action", ns + "/ProbeMatches") + "</s:Header><s:Body><d:ProbeMatches><d:ProbeMatch>"
+            + "<a:EndpointReference>" + element("a:Address", "urn:uuid:" + cameraId) + "</a:EndpointReference>"
+            + "<d:Types>dn:NetworkVideoTransmitter</d:Types>"
+            + "<d:Scopes>onvif://www.onvif.org/type/NetworkVideoTransmitter onvif://www.onvif.org/name/Voglander-Lab "
+            + "onvif://www.onvif.org/hardware/ONVIF-MEDIA1-LAB</d:Scopes>"
+            + element("d:XAddrs", endpoint().toString()) + "<d:MetadataVersion>1</d:MetadataVersion>"
+            + "</d:ProbeMatch></d:ProbeMatches></s:Body></s:Envelope>");
+    }
+
+    private static boolean validPort(int port) { return port >= 0 && port <= 65535; }
+
+    static InetAddress localAddress(String address) {
+        if (address == null || !address.matches("(0|[1-9][0-9]{0,2})(\\.(0|[1-9][0-9]{0,2})){3}"))
+            throw new IllegalArgumentException("Use literal loopback or explicitly isolated private IPv4");
+        String[] parts = address.split("\\.");
+        byte[] result = new byte[4];
+        int[] values = new int[4];
+        for (int i = 0; i < parts.length; i++) {
+            values[i] = Integer.parseInt(parts[i]);
+            if (values[i] > 255) throw new IllegalArgumentException("Invalid platform IP address");
+            result[i] = (byte) values[i];
+        }
+        if (!(values[0] == 127 || values[0] == 10 || (values[0] == 172 && values[1] >= 16 && values[1] <= 31)
+                || (values[0] == 192 && values[1] == 168))) throw new IllegalArgumentException("Use loopback or explicitly isolated private IPv4");
+        try {
+            return InetAddress.getByAddress(result);
+        } catch (java.net.UnknownHostException ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
+    private static void source(URI source, String bind) {
+        if (source == null || !"rtsp".equals(source.getScheme()) || !bind.equals(source.getHost())
+                || source.getRawUserInfo() != null || source.getRawFragment() != null
+                || source.getPort() == 0 || source.getPort() > 65535 || source.getRawPath() == null || source.getRawPath().isBlank()
+                || source.toASCIIString().length() > 1024) {
+            throw new IllegalArgumentException("RTSP source must use the camera's literal IP and a non-empty path with no user info");
+        }
+    }
+
+    private static Thread daemon(Runnable action, String name) {
+        var thread = new Thread(action, name);
+        thread.setDaemon(true);
+        return thread;
+    }
+
+    private synchronized void emit(String event) {
+        events.accept(event);
+    }
+
+    @Override public void close() {
+        if (!closed.compareAndSet(false, true)) return;
+        discovery.close();
+        notification.close();
+        http.stop(0);
+        workers.shutdownNow();
+        synchronized (nonces) {
+            nonces.clear();
+        }
+        try { listener.join(1000); }
+        catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+    }
+
+}

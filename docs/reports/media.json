@@ -1,0 +1,38 @@
+{
+  "zlmCommit": "a962dde",
+  "javaServerIndependentJar": true,
+  "javaClientIndependentJar": true,
+  "mediaCapability": true,
+  "unicastDiscovery": true,
+  "wrongPasswordRejected": true,
+  "decoded": {
+    "main": {
+      "frames": 12,
+      "width": 640,
+      "height": 360
+    },
+    "sub": {
+      "frames": 12,
+      "width": 320,
+      "height": 180
+    },
+    "recordedReplay": {
+      "frames": 12,
+      "width": 352,
+      "height": 288
+    }
+  },
+  "httpRequestCounts": {
+    "GetServices": 1,
+    "GetProfiles": 1,
+    "GetStreamUri": 90
+  },
+  "warmUriHttpRequestsPerOperation": 1,
+  "benchmark": {
+    "warmup": 10,
+    "samples": 80,
+    "p50Millis": 3.898,
+    "p95Millis": 6.671
+  },
+  "benchmarkScope": "loopback, sequential, Java SOAP round trips only"
+}
