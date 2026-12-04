@@ -19,6 +19,8 @@ mvn package
 
 Maven 坐标：io.github.lunasaw:onvif-client:0.1.0-SNAPSHOT 和 io.github.lunasaw:onvif-server:0.1.0-SNAPSHOT。尚未发布 Maven Central，可先从根目录执行 mvn install 后在本机引用。
 
+发布和自动递增版本见 [Maven 发布流程](docs/releasing.md)。
+
 ## 单独运行 Server
 
 先让 FFmpeg、ZLM 或其他 RTSP 服务提供两路授权测试素材，再把这两个地址交给模拟器。Server 只模拟 ONVIF 控制和发现，不负责转码或转发视频。

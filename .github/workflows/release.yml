@@ -1,0 +1,145 @@
+name: Publish ONVIF Maven packages
+on:
+  push:
+    branches: [master]
+    paths: ['pom.xml', 'onvif-client/**', 'onvif-server/**', 'scripts/release-version.py', '.github/workflows/release.yml']
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Destination (prepare only never uploads)
+        type: choice
+        options: [prepare, both, github, central]
+        default: prepare
+      version:
+        description: Optional version override for a manual recovery from the same commit
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: onvif-maven-release
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - id: version
+        env:
+          OVERRIDE: ${{ inputs.version }}
+        run: |
+          version="$(python3 scripts/release-version.py --run-number "$GITHUB_RUN_NUMBER" --version "$OVERRIDE")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - run: mvn --batch-mode -P release-assets verify
+      - run: python3 scripts/control-smoke.py
+        env:
+          ONVIF_BUILD_VERSION: ${{ steps.version.outputs.version }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: onvif-${{ steps.version.outputs.version }}
+          path: |
+            onvif-client/target/*.jar
+            onvif-server/target/*.jar
+          if-no-files-found: error
+  github:
+    needs: verify
+    if: github.event_name == 'push' || inputs.target == 'both' || inputs.target == 'github'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          server-id: github
+          server-username: MAVEN_ACTOR
+          server-password: MAVEN_TOKEN
+      - run: python3 scripts/release-version.py --version "$RELEASE_VERSION"
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+      - run: mvn --batch-mode -P release-assets,github-packages deploy
+        env:
+          MAVEN_ACTOR: ${{ github.actor }}
+          MAVEN_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  central:
+    needs: verify
+    if: (vars.CENTRAL_PUBLISH_ENABLED == 'true' && (github.event_name == 'push' || inputs.target == 'both')) || inputs.target == 'central'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check release prerequisites without printing secrets
+        env:
+          CENTRAL_USERNAME: ${{ secrets.OSSRH_USERNAME }}
+          CENTRAL_TOKEN: ${{ secrets.OSSRH_TOKEN }}
+          SIGNING_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          LICENSE_NAME: ${{ vars.ONVIF_LICENSE_NAME }}
+          LICENSE_URL: ${{ vars.ONVIF_LICENSE_URL }}
+        run: |
+          for requirement in CENTRAL_USERNAME CENTRAL_TOKEN SIGNING_KEY LICENSE_NAME LICENSE_URL; do
+            if [[ -z "${!requirement}" ]]; then
+              echo "::error::Maven Central prerequisite not configured: $requirement"
+              exit 1
+            fi
+          done
+          test -f LICENSE || { echo "::error::Commit the owner-approved LICENSE before Maven Central publication"; exit 1; }
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          server-id: central
+          server-username: CENTRAL_USERNAME
+          server-password: CENTRAL_TOKEN
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+      - run: python3 scripts/release-version.py --version "$RELEASE_VERSION"
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          LICENSE_NAME: ${{ vars.ONVIF_LICENSE_NAME }}
+          LICENSE_URL: ${{ vars.ONVIF_LICENSE_URL }}
+      - run: mvn --batch-mode -P release-assets,central deploy
+        env:
+          CENTRAL_USERNAME: ${{ secrets.OSSRH_USERNAME }}
+          CENTRAL_TOKEN: ${{ secrets.OSSRH_TOKEN }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          LICENSE_NAME: ${{ vars.ONVIF_LICENSE_NAME }}
+          LICENSE_URL: ${{ vars.ONVIF_LICENSE_URL }}
+  release:
+    needs: [verify, github]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: onvif-${{ needs.verify.outputs.version }}
+          path: dist
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          tag="v$RELEASE_VERSION"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --silent 2>/dev/null; then
+            echo "::error::Tag already exists; verify it before a manual recovery."
+            exit 1
+          fi
+          mkdir assets
+          find dist -name '*.jar' -type f -exec cp -t assets/ -- {} +
+          cd assets
+          jars=(*.jar)
+          test "${#jars[@]}" = 6
+          sha256sum -- "${jars[@]}" > SHA256SUMS
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --generate-notes "${jars[@]}" SHA256SUMS

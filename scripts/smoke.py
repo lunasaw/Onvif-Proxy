@@ -16,7 +16,7 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
-VERSION = "0.1.0-SNAPSHOT"
+VERSION = os.environ.get("ONVIF_BUILD_VERSION", "0.1.0-SNAPSHOT")
 HOST = "127.0.0.1"
 
 
