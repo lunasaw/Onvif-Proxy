@@ -1,8 +1,6 @@
 """Validate and align the three release POMs; never write the version back to master."""
 import argparse
 import re
-import os
-from xml.sax.saxutils import escape
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,16 +28,6 @@ else:
     target = f"{major}.{minor}.{patch + options.run_number - 1}"
 if not VERSION.fullmatch(target):
     parser.error("Release must be a numeric major.minor.patch")
-license_name, license_url = os.getenv("LICENSE_NAME"), os.getenv("LICENSE_URL")
-if bool(license_name) != bool(license_url):
-    parser.error("Provide both approved license fields or neither")
 for path, source in zip(files, sources):
-    source = re.sub(coordinate, lambda m: m[1] + target + m[3], source, count=1)
-    if path == files[0] and license_name and license_url:
-        if not license_url.startswith("https://") or not (ROOT / "LICENSE").is_file():
-            parser.error("Approved license file and HTTPS URL are required")
-        source = source.replace("  <developers>", "  <licenses><license><name>"
-            + escape(license_name) + "</name><url>" + escape(license_url)
-            + "</url><distribution>repo</distribution></license></licenses>\n  <developers>", 1)
-    path.write_text(source)
+    path.write_text(re.sub(coordinate, lambda m: m[1] + target + m[3], source, count=1))
 print(target)
