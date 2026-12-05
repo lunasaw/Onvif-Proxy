@@ -15,6 +15,7 @@ import java.net.MulticastSocket;
 import java.net.NetworkInterface;
 import java.net.SocketException;
 import java.net.URI;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -46,10 +47,22 @@ public final class OnvifServer implements AutoCloseable {
             "GetServiceCapabilities", "GetConfigurations", "GetConfiguration", "GetConfigurationOptions", "GetNodes", "GetNode",
             "GetStatus", "AbsoluteMove", "RelativeMove", "ContinuousMove", "Stop", "GetPresets", "SetPreset", "GotoPreset",
             "RemovePreset", "GetEventProperties", "CreatePullPointSubscription", "PullMessages", "Renew", "Unsubscribe", "SetSynchronizationPoint",
-            "GetRecordings", "GetRecordingConfiguration", "GetReplayUri");
+            "GetRecordings", "GetRecordingConfiguration", "GetReplayUri", "FindRecordings",
+            "GetRecordingSearchResults", "GetRecordingInformation", "GetSearchState", "EndSearch",
+            "GetRecordingJobs", "GetRecordingJobConfiguration", "GetRecordingJobState", "SetRecordingJobMode");
 
     public record Config(String bind, int httpPort, int discoveryPort, URI mainRtsp, URI subRtsp,
-                         String cameraName, String username, String password, boolean multicast, URI replayRtsp) {
+                         String cameraName, String username, String password, boolean multicast, URI replayRtsp, Instant archiveStart, Instant archiveEnd, Path recordingDirectory) {
+        public Config(String bind, int httpPort, int discoveryPort, URI mainRtsp, URI subRtsp,
+                      String cameraName, String username, String password, boolean multicast, URI replayRtsp,
+                      Instant archiveStart, Instant archiveEnd) {
+            this(bind, httpPort, discoveryPort, mainRtsp, subRtsp, cameraName, username, password, multicast, replayRtsp,
+                archiveStart, archiveEnd, null);
+        }
+        public Config(String bind, int httpPort, int discoveryPort, URI mainRtsp, URI subRtsp,
+                      String cameraName, String username, String password, boolean multicast, URI replayRtsp) {
+            this(bind, httpPort, discoveryPort, mainRtsp, subRtsp, cameraName, username, password, multicast, replayRtsp, null, null);
+        }
         public Config(String bind, int httpPort, int discoveryPort, URI mainRtsp, URI subRtsp,
                       String cameraName, String username, String password, boolean multicast) {
             this(bind, httpPort, discoveryPort, mainRtsp, subRtsp, cameraName, username, password, multicast, null);
@@ -61,6 +74,12 @@ public final class OnvifServer implements AutoCloseable {
             source(mainRtsp, bind);
             source(subRtsp, bind);
             if (replayRtsp != null) source(replayRtsp, bind);
+            if ((archiveStart == null) != (archiveEnd == null) || (archiveStart != null
+                    && (replayRtsp == null || !archiveStart.isBefore(archiveEnd))))
+                throw new IllegalArgumentException("Archive interval requires replay RTSP and an increasing UTC interval");
+            if (recordingDirectory != null && (replayRtsp == null || archiveStart != null || username == null))
+                throw new IllegalArgumentException("Managed archive requires authenticated lab, replay RTSP and no static interval");
+            if (recordingDirectory != null) OnvifRecordingJob.validateDirectory(recordingDirectory);
             if (cameraName == null || cameraName.isBlank() || cameraName.length() > 80 || cameraName.chars().anyMatch(c -> c < 32))
                 throw new IllegalArgumentException("Camera name must contain 1 to 80 printable characters");
             if ((username == null) != (password == null) || (username != null
@@ -94,7 +113,7 @@ public final class OnvifServer implements AutoCloseable {
         this.http = HttpServer.create(new InetSocketAddress(ip, config.httpPort()), 64);
         this.address = "http://" + config.bind() + ":" + http.getAddress().getPort();
         this.notification = new OnvifEvents(address);
-        this.replay = new OnvifReplay(config.replayRtsp(), address + DEVICE_PATH);
+        this.replay = new OnvifReplay(config.replayRtsp(), address + DEVICE_PATH, config.archiveStart(), config.archiveEnd(), config.recordingDirectory());
         try {
             this.discovery = openDiscovery(config, ip);
         } catch (IOException | RuntimeException ex) {
@@ -112,6 +131,7 @@ public final class OnvifServer implements AutoCloseable {
             http.createContext(OnvifReplay.RECORDING_PATH, this::handle);
             http.createContext(OnvifReplay.REPLAY_PATH, this::handle);
         }
+        if (replay.searchEnabled()) http.createContext(OnvifRecordingSearch.PATH, this::handle);
         listener = daemon(this::listen, "onvif-lab-discovery");
     }
 
@@ -205,6 +225,7 @@ public final class OnvifServer implements AutoCloseable {
                 "<tds:GetServicesResponse>" + service(DEVICE, DEVICE_PATH) + service(MEDIA, MEDIA_PATH) + service(PTZ, PTZ_PATH)
                     + service(EVENTS, OnvifEvents.PATH) + (replay.enabled()
                         ? service(RECORDING, OnvifReplay.RECORDING_PATH) + service(REPLAY, OnvifReplay.REPLAY_PATH) : "")
+                    + (replay.searchEnabled() ? service(SEARCH, OnvifRecordingSearch.PATH) : "")
                     + "</tds:GetServicesResponse>");
             if (tag(op, DEVICE, "GetCapabilities")) return success(capabilities(op));
         }
@@ -249,7 +270,11 @@ public final class OnvifServer implements AutoCloseable {
             body.append("<tt:Extension><tt:Recording>").append(element("tt:XAddr", address + OnvifReplay.RECORDING_PATH))
                 .append("<tt:ReceiverSource>false</tt:ReceiverSource><tt:MediaProfileSource>false</tt:MediaProfileSource>"
                     + "<tt:DynamicRecordings>false</tt:DynamicRecordings><tt:DynamicTracks>false</tt:DynamicTracks>"
-                    + "<tt:MaxStringLength>128</tt:MaxStringLength></tt:Recording><tt:Replay>")
+                    + "<tt:MaxStringLength>128</tt:MaxStringLength></tt:Recording>");
+            if (replay.searchEnabled()) body.append("<tt:Search>")
+                .append(element("tt:XAddr", address + OnvifRecordingSearch.PATH))
+                .append("<tt:MetadataSearch>false</tt:MetadataSearch></tt:Search>");
+            body.append("<tt:Replay>")
                 .append(element("tt:XAddr", address + OnvifReplay.REPLAY_PATH)).append("</tt:Replay></tt:Extension>");
         }
         return body.append("</tds:Capabilities></tds:GetCapabilitiesResponse>").toString();
@@ -406,6 +431,7 @@ public final class OnvifServer implements AutoCloseable {
         notification.close();
         http.stop(0);
         workers.shutdownNow();
+        replay.close();
         synchronized (nonces) {
             nonces.clear();
         }
