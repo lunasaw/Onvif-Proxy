@@ -1,6 +1,7 @@
 package io.github.lunasaw.onvif.server;
 
 import java.net.URI;
+import java.time.Instant;
 import org.w3c.dom.Element;
 
 import static io.github.lunasaw.onvif.server.OnvifWire.*;
@@ -14,17 +15,23 @@ final class OnvifReplay {
     private final URI source;
     private final String deviceEndpoint;
 
-    OnvifReplay(URI source, String deviceEndpoint) {
+    private final OnvifRecordingSearch search;
+
+    OnvifReplay(URI source, String deviceEndpoint, Instant start, Instant end) {
         this.source = source;
         this.deviceEndpoint = deviceEndpoint;
+        this.search = start == null ? null : new OnvifRecordingSearch(start, end, deviceEndpoint);
     }
 
     boolean enabled() { return source != null; }
+    boolean searchEnabled() { return search != null; }
     boolean acceptsPath(String path) {
-        return enabled() && (RECORDING_PATH.equals(path) || REPLAY_PATH.equals(path));
+        return (enabled() && (RECORDING_PATH.equals(path) || REPLAY_PATH.equals(path)))
+            || (searchEnabled() && OnvifRecordingSearch.PATH.equals(path));
     }
 
     Reply dispatch(String path, Element operation) {
+        if (searchEnabled() && OnvifRecordingSearch.PATH.equals(path)) return search.dispatch(operation);
         if (RECORDING_PATH.equals(path)) {
             if (tag(operation, RECORDING, "GetServiceCapabilities")) {
                 return success("<trc:GetServiceCapabilitiesResponse><trc:Capabilities DynamicRecordings=\"false\" "

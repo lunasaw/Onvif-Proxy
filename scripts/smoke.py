@@ -124,6 +124,7 @@ port=0
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         for profile in ("main", "sub"):
             retries(lambda: (api("getMediaList", schema="rtsp", app="live", stream=profile) or {}).get("data"))
+        archive_start, archive_end = "2026-01-01T00:00:00Z", "2026-01-01T00:00:03Z"
         archive = work / "known-recorded-source.mp4"
         subprocess.run([ffmpeg,"-nostdin","-v","error","-f","lavfi","-i","testsrc2=size=352x288:rate=12",
              "-t","3","-c:v","libx264","-threads","1","-g","12","-movflags","+faststart",str(archive)],
@@ -142,7 +143,8 @@ port=0
             server = stack.enter_context(managed(
                 [java, "-jar", str(server_jar), "--username", "lab", "--main-rtsp", f"rtsp://{HOST}:{rtsp}/live/main",
                  "--sub-rtsp", f"rtsp://{HOST}:{rtsp}/live/sub",
-                 "--replay-rtsp", f"rtsp://{HOST}:{rtsp}/vod/archive"],
+                 "--replay-rtsp", f"rtsp://{HOST}:{rtsp}/vod/archive",
+                 "--archive-start", archive_start, "--archive-end", archive_end],
                 stdout=out, stderr=subprocess.DEVNULL, env=dict(os.environ, ONVIF_LAB_PASSWORD=password)))
         ready = retries(lambda: ready_event(trace))
 
@@ -163,6 +165,10 @@ port=0
             decoded[token] = {"frames":decode(ffmpeg,stream,width,height),"width":width,"height":height}
         replay_url = subprocess.run([java,"-cp",str(client_jar),str(SCRIPTS/"ReplayCheck.java"),endpoint],
             capture_output=True,text=True,check=True,timeout=15,env=auth).stdout.strip()
+        searched_url = subprocess.run([java, "-cp", str(client_jar), str(SCRIPTS/"RecordingSearchCheck.java"),
+            endpoint, archive_start, archive_end], capture_output=True, text=True, check=True,
+            timeout=40, env=auth).stdout.strip()
+        assert searched_url == replay_url, "The time-window result must resolve to the actual archive"
         replay_loaded = api("loadMP4File", vhost="__defaultVhost__", app="vod", stream="archive",
             file_path=str(archive), file_repeat=1)
         assert replay_loaded is not None and replay_loaded.get("data",{}).get("duration_ms",0)>0

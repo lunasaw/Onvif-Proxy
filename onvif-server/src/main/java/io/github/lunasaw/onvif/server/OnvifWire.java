@@ -24,6 +24,7 @@ final class OnvifWire {
     static final String WSN = "http://docs.oasis-open.org/wsn/b-2";
     static final String TOPIC = "http://www.onvif.org/ver10/topics";
     static final String RECORDING = "http://www.onvif.org/ver10/recording/wsdl";
+    static final String SEARCH = "http://www.onvif.org/ver10/search/wsdl";
     static final String REPLAY = "http://www.onvif.org/ver10/replay/wsdl";
     static final String TYPES = "http://www.onvif.org/ver10/schema";
     static final String WSSE = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd";
@@ -93,7 +94,7 @@ final class OnvifWire {
         return "<?xml version=\"1.0\" encoding=\"UTF-8\"?><s:Envelope xmlns:s=\"" + S + "\" xmlns:tds=\"" + DEVICE
             + "\" xmlns:trt=\"" + MEDIA + "\" xmlns:tt=\"" + TYPES + "\" xmlns:tptz=\"" + PTZ
             + "\" xmlns:tev=\"" + EVENTS + "\" xmlns:wsnt=\"" + WSN + "\" xmlns:wsa=\"" + WSA10
-            + "\" xmlns:tns1=\"" + TOPIC + "\" xmlns:trc=\"" + RECORDING + "\" xmlns:trp=\"" + REPLAY + "\"><s:Body>" + body + "</s:Body></s:Envelope>";
+            + "\" xmlns:tns1=\"" + TOPIC + "\" xmlns:trc=\"" + RECORDING + "\" xmlns:trp=\"" + REPLAY + "\" xmlns:tse=\"" + SEARCH + "\"><s:Body>" + body + "</s:Body></s:Envelope>";
     }
 
     record Reply(int status, String body) {}

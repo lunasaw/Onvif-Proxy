@@ -9,7 +9,7 @@
 | 通道目录、预览、点播停止 | Media1 GetProfiles、GetStreamUri、按 Token 主/子码流、RTSP 客户端关流 | FFmpeg 解码画面；控制面请求数和媒体面分开统计 |
 | 云台移动、停止、状态、预置位 | PTZ ContinuousMove / RelativeMove / AbsoluteMove / Stop / GetStatus、Get/Set/Goto/RemovePreset | Client 收到状态、Server 内部状态可查询，验证失败入参及停止后位置不漂移 |
 | 告警上报、建立订阅、续订、退订 | PullPoint Create/PullMessages/Renew/Unsubscribe | 模拟器生成可追溯的事件，退订后不能再拉取；不把 SDK 成功回执当成事件 |
-| 设备录像查询和回放 | Recording/Search/Replay 能力（支持它的设备才开启） | 当前外部存档回放实际解码；时间段检索暂不支持 |
+| 设备录像查询和回放 | Recording/Search/Replay 能力（支持它的设备才开启） | 只读外部存档支持 UTC 区间重叠检索、RTSP 回放解码和播放器 TEARDOWN；设备写入、UTC 精确跳转和完整 Profile G 不支持，可扩展 |
 | 配置读取、修改、重启 | 依服务能力对应的 ONVIF 设备/媒体配置或 SystemReboot | 配置改完重新读回；没有等价支持的操作标为不适用 |
 | SIP REGISTER、BYE、国标移动位置上报、国标语音广播 | 无一一对应；设备发现、RTSP 会话关闭与 ONVIF 标准控制分别处理 | 不提供同名占位接口；ONVIF Audio Backchannel 独立看设备声明，不宣称等同 |
 | 布撤防、告警历史 | 与设备事件、规则/厂商能力有关，没有普遍通用的一对一操作 | 不以通用模拟 ACK 冒充设备已布防 |
