@@ -72,7 +72,7 @@ python3 scripts/smoke.py --zlm-bin /path/to/MediaServer
 
 - `PtzClient`：读状态，绝对/相对/连续移动、停止、预置位设置、查询、调用和删除。模拟器可观察到位置和运动状态变化，不只是返回 ACK。
 - `EventClient`：PullPoint 创建、取消息、续期和退订。模拟事件只出现在测试 Server，不对真实摄像头造事件。
-- `RecordingClient`：通过设备声明的 Recording / Search / Replay 服务查询录像、按 UTC 时间段筛选并获取对应的 RTSP 回放 URI。模拟 Server 须配置 `--replay-rtsp`；额外配置 `--archive-start` 和 `--archive-end` 才声明 Search。它是只读实验归档，不接管设备或平台存储，不代替云端录像。见[归档复验](docs/reports/recording-search.md)。
+- `RecordingClient`：通过设备声明的 Recording / Search / Replay 服务查询录像、按 UTC 时间段筛选并获取对应的 RTSP 回放 URI。模拟 Server 须配置 `--replay-rtsp`；额外配置 `--archive-start` 和 `--archive-end` 才声明 Search。可选 `--record-directory` 支持一个受限的合成流录像任务，从零录制后再查询和回放；不代替云端录像。见[归档复验](docs/reports/recording-search.md)。
 
 按现有国标 Lab 的用途对照，非一一对应的功能、未实现的操作及扩展入口见 [对照矩阵](docs/parity-matrix.md)。
 

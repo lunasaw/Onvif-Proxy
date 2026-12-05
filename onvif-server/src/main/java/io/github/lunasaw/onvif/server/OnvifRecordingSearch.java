@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Supplier;
 import org.w3c.dom.Element;
 
 import static io.github.lunasaw.onvif.server.OnvifWire.*;
@@ -14,25 +15,25 @@ final class OnvifRecordingSearch {
     static final String PATH = "/onvif/search_service";
     private static final String SOURCE_ID = "urn:voglander:lab:replay";
     private static final int MAX_SESSIONS = 32;
-    private final Instant start;
-    private final Instant end;
+    private final Supplier<OnvifRecordingJob.Archive> archiveSupplier;
     private final String address;
     private final Map<String, Session> sessions = new HashMap<>();
 
     private static final class Session {
         final Duration keepAlive;
         Instant expiry;
-        boolean pending;
-        Session(Duration keepAlive, Instant now, boolean pending) {
+        OnvifRecordingJob.Archive pending;
+        final Instant endpoint;
+        Session(Duration keepAlive, Instant now, OnvifRecordingJob.Archive pending, Instant endpoint) {
             this.keepAlive = keepAlive;
             this.expiry = now.plus(keepAlive);
             this.pending = pending;
+            this.endpoint = endpoint;
         }
     }
 
-    OnvifRecordingSearch(Instant start, Instant end, String address) {
-        this.start = start;
-        this.end = end;
+    OnvifRecordingSearch(Supplier<OnvifRecordingJob.Archive> archiveSupplier, String address) {
+        this.archiveSupplier = archiveSupplier;
         this.address = address;
     }
 
@@ -45,7 +46,9 @@ final class OnvifRecordingSearch {
         }
         if (tag(op, SEARCH, "GetRecordingInformation")) {
             if (!OnvifReplay.TOKEN.equals(value(op, SEARCH, "RecordingToken"))) return fault(400, "Unknown recording token");
-            return success("<tse:GetRecordingInformationResponse>" + info("tse:RecordingInformation")
+            var archive = archiveSupplier.get();
+            if (archive == null) return fault(400, "Recording not finalized");
+            return success("<tse:GetRecordingInformationResponse>" + info("tse:RecordingInformation", archive)
                 + "</tse:GetRecordingInformationResponse>");
         }
         if (tag(op, SEARCH, "FindRecordings")) {
@@ -75,7 +78,8 @@ final class OnvifRecordingSearch {
                 }
             }
             String token = UUID.randomUUID().toString();
-            sessions.put(token, new Session(keepAlive, now, match));
+            var archive = archiveSupplier.get();
+            sessions.put(token, new Session(keepAlive, now, match ? archive : null, archive == null ? now : archive.end()));
             return success("<tse:FindRecordingsResponse>" + element("tse:SearchToken", token) + "</tse:FindRecordingsResponse>");
         }
         if (!(tag(op, SEARCH, "GetSearchState") || tag(op, SEARCH, "GetRecordingSearchResults")
@@ -85,7 +89,7 @@ final class OnvifRecordingSearch {
         if (session == null) return fault(400, "Unknown or expired search token");
         if (tag(op, SEARCH, "EndSearch")) {
             sessions.remove(token);
-            return success("<tse:EndSearchResponse>" + element("tse:Endpoint", end.toString()) + "</tse:EndSearchResponse>");
+            return success("<tse:EndSearchResponse>" + element("tse:Endpoint", session.endpoint.toString()) + "</tse:EndSearchResponse>");
         }
         session.expiry = now.plus(session.keepAlive);
         if (tag(op, SEARCH, "GetSearchState")) {
@@ -97,21 +101,21 @@ final class OnvifRecordingSearch {
         } catch (NumberFormatException invalid) {
             return fault(400, "Invalid page size");
         }
-        String result = session.pending ? info("tt:RecordingInformation") : "";
-        session.pending = false;
+        String result = session.pending != null ? info("tt:RecordingInformation", session.pending) : "";
+        session.pending = null;
         return success("<tse:GetRecordingSearchResultsResponse><tse:ResultList><tt:SearchState>Completed</tt:SearchState>"
             + result + "</tse:ResultList></tse:GetRecordingSearchResultsResponse>");
     }
 
-    private String info(String wrapper) {
+    private String info(String wrapper, OnvifRecordingJob.Archive archive) {
         return "<" + wrapper + ">" + element("tt:RecordingToken", OnvifReplay.TOKEN)
             + "<tt:Source>" + element("tt:SourceId", SOURCE_ID) + "<tt:Name>Configured replay fixture</tt:Name>"
             + "<tt:Location>Isolated lab</tt:Location><tt:Description>Externally supplied archive</tt:Description>"
             + element("tt:Address", address) + "</tt:Source>"
-            + element("tt:EarliestRecording", start.toString()) + element("tt:LatestRecording", end.toString())
+            + element("tt:EarliestRecording", archive.start().toString()) + element("tt:LatestRecording", archive.end().toString())
             + "<tt:Content>Read-only archive</tt:Content><tt:Track><tt:TrackToken>video</tt:TrackToken>"
             + "<tt:TrackType>Video</tt:TrackType><tt:Description>Archive video</tt:Description>"
-            + element("tt:DataFrom", start.toString()) + element("tt:DataTo", end.toString())
+            + element("tt:DataFrom", archive.start().toString()) + element("tt:DataTo", archive.end().toString())
             + "</tt:Track><tt:RecordingStatus>Stopped</tt:RecordingStatus></" + wrapper + ">";
     }
 }

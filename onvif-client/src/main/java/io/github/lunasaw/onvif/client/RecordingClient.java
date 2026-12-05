@@ -18,6 +18,10 @@ public final class RecordingClient {
     public static final String REPLAY_SERVICE = "http://www.onvif.org/ver10/replay/wsdl";
 
     public record Recording(String token, String content) {}
+    public record Job(String token, String recordingToken, String mode) {}
+    public record JobState(String recordingToken, String state) {}
+    public enum Mode { Active, Idle }
+
     /** Recording coverage (not a guarantee there are no gaps within this interval). */
     public record Coverage(String token, String content, Instant earliest, Instant latest, String status) {}
 
@@ -113,6 +117,38 @@ public final class RecordingClient {
         @Override public void close() throws IOException, InterruptedException {
             transport.call(endpoint, SEARCH_SERVICE, "EndSearch", tokenXml, credentials);
         }
+    }
+
+    public List<Job> jobs(OnvifClient.Credentials credentials) throws IOException, InterruptedException {
+        var response = transport.call(recording, RECORDING_SERVICE, "GetRecordingJobs", "", credentials);
+        var jobs = new ArrayList<Job>();
+        for (var row : Xml.elements(response, RECORDING_SERVICE, "JobItem", 256)) {
+            String token = Xml.text(row, "JobToken");
+            if (!token.isBlank() && token.length() <= 256) {
+                jobs.add(new Job(token, Xml.text(row, "RecordingToken"), Xml.text(row, "Mode")));
+            }
+        }
+        return List.copyOf(jobs);
+    }
+
+    public void setJobMode(String token, Mode mode, OnvifClient.Credentials credentials) throws IOException, InterruptedException {
+        transport.call(recording, RECORDING_SERVICE, "SetRecordingJobMode", jobToken(token)
+            + "<m:Mode>" + Objects.requireNonNull(mode) + "</m:Mode>", credentials);
+    }
+
+    public JobState jobState(String token, OnvifClient.Credentials credentials) throws IOException, InterruptedException {
+        var response = transport.call(recording, RECORDING_SERVICE, "GetRecordingJobState", jobToken(token), credentials);
+        var state = Xml.first(response, RECORDING_SERVICE, "State");
+        String status = Xml.text(state, "State");
+        String recordingToken = Xml.text(state, "RecordingToken");
+        if (recordingToken.isBlank() || status.isBlank()) throw new IOException("Invalid ONVIF recording job state");
+        return new JobState(recordingToken, status);
+    }
+
+    private static String jobToken(String token) {
+        if (token == null || token.isBlank() || token.length() > 256)
+            throw new IllegalArgumentException("Choose a valid recording job token");
+        return "<m:JobToken>" + Xml.escape(token) + "</m:JobToken>";
     }
 
     public URI replayUri(String recordingToken, OnvifClient.Credentials credentials) throws IOException, InterruptedException {

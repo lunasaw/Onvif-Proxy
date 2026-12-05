@@ -215,5 +215,12 @@ def main():
     run(args.zlm_bin.resolve(strict=True), args.ffmpeg, args.java)
 
 
+def archive_frames(source, options):
+    output = subprocess.check_output(["ffmpeg", "-hide_banner", "-loglevel", "error", *options, "-i", str(source),
+                                      "-map", "0:v:0", "-frames:v", "12", "-f", "framemd5", "-"],
+                                     text=True, timeout=20)
+    return [line.rsplit(",", 1)[1].strip() for line in output.splitlines() if line and not line.startswith("#")]
+
+
 if __name__ == "__main__":
     main()

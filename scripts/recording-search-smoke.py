@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 from load import jars
-from smoke import SCRIPTS, managed, ready_event, retries
+from smoke import SCRIPTS, archive_frames, managed, ready_event, retries
 
 
 def main():
@@ -40,20 +40,13 @@ def main():
                                       env=dict(os.environ, ONVIF_USERNAME="archive-check", ONVIF_PASSWORD=password)).strip()
         if uri != args.archive_rtsp:
             raise AssertionError("Replay returned an unexpected URI")
-        actual = frames(uri, ["-rtsp_transport", "tcp"])
+        actual = archive_frames(uri, ["-rtsp_transport", "tcp"])
         if len(actual) != 12:
             raise AssertionError("Expected 12 frames decoded from device archive")
-        if args.compare_mp4 and actual != frames(args.compare_mp4, []):
+        if args.compare_mp4 and actual != archive_frames(args.compare_mp4, []):
             raise AssertionError("Returned replay stream does not match the supplied source clip")
         print(json.dumps({"searchWindows": "passed", "sessionsReleased": True,
                           "decodedFrames": len(actual), "sourceFrameHashMatch": bool(args.compare_mp4)}))
-
-
-def frames(source, options):
-    output = subprocess.check_output(["ffmpeg", "-hide_banner", "-loglevel", "error", *options, "-i", str(source),
-                                      "-map", "0:v:0", "-frames:v", "12", "-f", "framemd5", "-"],
-                                     text=True, timeout=20)
-    return [line.rsplit(",", 1)[1].strip() for line in output.splitlines() if line and not line.startswith("#")]
 
 
 if __name__ == "__main__":

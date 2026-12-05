@@ -42,3 +42,34 @@ python scripts/recording-search-smoke.py \
 - 本模拟器不负责写入录像、录制任务启停和保留策略；不支持事件/元数据检索、任意 XPath 或源过滤。
 - 客户端提供归档索引和 RTSP URI，不会把归档切成请求长度；日期到 RTSP `Range: clock=` 定位、反向播放和媒体录像任务不在本次实现中。
 - 不等同于摄像头 Profile G 认证；真实厂商摄像头、Voglander 页面、WebRTC 录像播放和平台云录像必须单独验收。
+
+## 可选录像启停模拟
+
+使用 `--record-directory` 启用模拟器内置的一次性录像任务。必须配置 WS-Security 用户名/密码和同主机的 `--replay-rtsp`，不能同时传静态 `--archive-start`/`--archive-end`。目录须为已存在、可写且不含 `onvif-device-archive.mp4` 的专用目录。模拟器从 FFmpeg 实时生成固定测试画面，不读取摄像头、网络流或第三方视频，不采用预录文件。任务运行上限 60 秒，完成后 `ffprobe` 解析实际视频时长后才原子发布 MP4。服务退出不视为有效停录。
+
+- `GetRecordingJobs`：一个预置录像任务。
+- `GetRecordingJobState`：验证实际录制开始或结束。
+- `SetRecordingJobMode(Active / Idle)`：开始 / 停止并完成录像。
+- 活动录制不进入归档索引；有完成的媒体后，Search 返回同一录像令牌，Replay URI 由外部 RTSP 服务映射到刚生成的文件。
+
+准备本地 RTSP 服务（如仅启用 RTSP/TCP 的 MediaMTX），让 `/archive` 在有读取请求时执行：
+
+```bash
+ffmpeg -nostdin -re -stream_loop -1 -i /your/lab/onvif-device-archive.mp4 \
+  -c:v copy -an -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:18955/archive
+```
+
+随后：
+
+```bash
+python scripts/managed-recording-smoke.py \
+  --record-directory /your/lab --archive-rtsp rtsp://127.0.0.1:18955/archive
+```
+
+**实测**：此前没有任何归档文件，模拟器完成后生成 3.583333 秒 H.264 文件；搜索窗口匹配；回放解码 12 帧与新文件内容逐帧相等；服务器收到 TEARDOWN 并释放读取会话。
+
+```json
+{"jobStarted":true,"jobFinalized":true,"searchWindows":"passed","decodedFrames":12,"sourceFrameHashMatch":true}
+```
+
+仅一个合成源、一个预置任务和一个归档，范围是模拟器功能，不等同于设备硬件认证。起点取模拟器启动录制请求的时间、时长来自实际视频轨；本次不承诺逐帧 UTC 对时、跨进程索引恢复、动态任务 CRUD、循环录像及保留或清理、真实设备和 Voglander 页面连通。

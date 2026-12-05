@@ -2,6 +2,7 @@ package io.github.lunasaw.onvif.server;
 
 import java.io.IOException;
 import java.net.URI;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.HashMap;
@@ -14,7 +15,7 @@ import static io.github.lunasaw.onvif.server.OnvifWire.json;
 /** Standalone entry point; no framework and no third-party ONVIF library. */
 public final class OnvifServerMain {
     private static final Set<String> OPTIONS =
-        Set.of("--bind", "--http-port", "--discovery-port", "--main-rtsp", "--sub-rtsp", "--name", "--username", "--replay-rtsp", "--archive-start", "--archive-end");
+        Set.of("--bind", "--http-port", "--discovery-port", "--main-rtsp", "--sub-rtsp", "--name", "--username", "--replay-rtsp", "--archive-start", "--archive-end", "--record-directory");
 
     private OnvifServerMain() {}
 
@@ -73,7 +74,8 @@ public final class OnvifServerMain {
             options.getOrDefault("--name", "Synthetic Camera"), username,
             username == null ? null : System.getenv("ONVIF_LAB_PASSWORD"), multicast,
             options.containsKey("--replay-rtsp") ? uri(options, "--replay-rtsp") : null,
-            instant(options, "--archive-start"), instant(options, "--archive-end"));
+            instant(options, "--archive-start"), instant(options, "--archive-end"),
+            options.containsKey("--record-directory") ? Path.of(options.get("--record-directory")) : null);
     }
 
     private static Instant instant(Map<String, String> options, String name) {
@@ -94,6 +96,7 @@ public final class OnvifServerMain {
               --http-port PORT --discovery-port PORT  0 chooses an ephemeral port
               --replay-rtsp URI                       optional external replay fixture; read-only catalog
               --archive-start UTC --archive-end UTC   optional indexed bounds for the configured archive
+              --record-directory DIR                  opt-in one synthetic capture; requires authentication + replay RTSP
               --name NAME                             default Synthetic Camera
               --username NAME                         enables WS-Security; set ONVIF_LAB_PASSWORD
               --multicast                             UDP 3702 on an explicitly isolated private IPv4 interface
