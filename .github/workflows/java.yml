@@ -14,6 +14,8 @@ jobs:
           cache: maven
       - run: mvn --batch-mode verify
       - run: python3 scripts/control-smoke.py
+      - run: java -cp onvif-client/target/classes:onvif-server/target/classes scripts/StableIdentityCheck.java
+      - run: java -cp onvif-client/target/classes:onvif-server/target/classes scripts/SharedTransportCheck.java
   release-candidate:
     runs-on: ubuntu-latest
     timeout-minutes: 15
