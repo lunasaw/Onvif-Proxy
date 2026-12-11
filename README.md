@@ -85,3 +85,34 @@ python3 scripts/load.py
 ```
 
 控制验收用独立 Client 和 Server 进程。压测在 Linux 回环网段执行，输出 1／8／32 并发的吞吐、延迟、失败计数和两个进程的 RSS。详细数据及边界见 [压测和内存报告](docs/reports/load-and-memory.md)。不把这些回环指标当作真实摄像头或跨网性能。
+
+### Stable simulator identity (embedded Java)
+
+The existing `OnvifServer.start(config, eventConsumer)` generates a new device identity for each instance. An embedding application can persist an identity and pass it again after a listener restart:
+
+```java
+var identity = new OnvifServer.Identity(
+    UUID.fromString("f26d504e-b7d1-45cd-87c2-eccab7b9054c"), "some-lab-camera-1");
+var camera = OnvifServer.start(config, identity, eventConsumer);
+```
+
+The UUID is advertised in WS-Discovery's endpoint reference and the serial in
+`GetDeviceInformation`. Use a unique UUID and serial for each logical camera.
+
+### Shared transport for embedded loopback labs
+
+An opt-in `OnvifServerGroup(httpPort, maxDevices, soapWorkers)` gives a group
+one loopback HTTP listener, a bounded shared SOAP worker pool and a shared UDP
+discovery selector. Start each camera with `group.start(config, identity,
+eventConsumer)`; close the returned camera to remove just its endpoints, or
+close the group to stop all cameras. Each camera keeps its own unicast UDP port,
+UUID-prefixed SOAP paths, identity and protocol state. Group configuration uses
+`httpPort=0` in each camera config because the group owns the HTTP port; no LAN
+multicast or managed recording workers are allowed in this mode.
+
+The group still requires one UDP socket per camera and sufficient file
+descriptors. SOAP capacity and latency depend on the configured worker count and
+request mix. The configuration ceiling is not a measured capacity guarantee.
+
+See [the opt-in loopback load exercise](docs/shared-transport-scale.md) for
+the protocol checks and reproduction steps.
