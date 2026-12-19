@@ -2,18 +2,15 @@ package io.github.lunasaw.onvif.server;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.LinkedHashMap;
-import java.util.Map;
-import java.util.UUID;
+import java.util.stream.Collectors;
 import org.w3c.dom.Element;
 
 import static io.github.lunasaw.onvif.server.OnvifWire.*;
 
-/** One simulated PTZ head shared by the main and sub Media1 profiles. */
+/** Wire validation for the default head or an optional device-owned model. */
 final class OnvifPtz {
     private static final String CONFIG = "ptz-head";
     private static final String NODE = "lab-ptz-node";
-    private static final int MAX_PRESETS = 32;
     private static final String SPACE = "http://www.onvif.org/ver10/tptz/";
     private static final String ABS_PT = SPACE + "PanTiltSpaces/PositionGenericSpace";
     private static final String ABS_Z = SPACE + "ZoomSpaces/PositionGenericSpace";
@@ -22,167 +19,119 @@ final class OnvifPtz {
     private static final String CONT_PT = SPACE + "PanTiltSpaces/VelocityGenericSpace";
     private static final String CONT_Z = SPACE + "ZoomSpaces/VelocityGenericSpace";
 
-    private Pose pose = new Pose(0, 0, 0);
-    private Pose velocity = new Pose(0, 0, 0);
-    private long lastMotion;
-    private long motionEnd;
-    private final Map<String, Preset> presets = new LinkedHashMap<>();
+    private final PtzPort port;
+
+    OnvifPtz() { this(null); }
+    OnvifPtz(PtzPort port) { this.port = port == null ? new LocalPtz() : port; }
+
+    private static String configurationToken(String head) { return head.isEmpty() ? CONFIG : "ptz-" + head; }
+    private static String nodeToken(String head) { return head.isEmpty() ? NODE : "node-" + head; }
+
+    private String resolve(String token, boolean node) {
+        return port.heads().stream()
+            .filter(id -> token.equals(node ? nodeToken(id) : configurationToken(id)))
+            .findFirst().orElseThrow(() -> new IllegalArgumentException("Unknown PTZ token"));
+    }
 
     synchronized Reply dispatch(Element command) {
         if (command == null || !PTZ.equals(command.getNamespaceURI())) return fault(400, "Invalid PTZ request");
-        String operation = command.getLocalName();
+        String op = command.getLocalName();
         try {
-            if (switch (operation) {
-                case "GetStatus", "AbsoluteMove", "RelativeMove", "ContinuousMove", "Stop",
-                     "GetPresets", "SetPreset", "GotoPreset", "RemovePreset" -> true;
-                default -> false;
-            }) {
-                String profile = value(command, PTZ, "ProfileToken");
-                if (!"main".equals(profile) && !"sub".equals(profile)) return fault(400, "Unknown media profile");
-            }
-            integrate(System.nanoTime());
-            return switch (operation) {
-                case "GetServiceCapabilities" -> reply(operation, "<tptz:Capabilities MoveStatus=\"true\" StatusPosition=\"true\"/>");
-                case "GetConfigurations" -> reply(operation, configuration("tptz:PTZConfiguration"));
-                case "GetConfiguration" -> CONFIG.equals(value(command, PTZ, "PTZConfigurationToken"))
-                    ? reply(operation, configuration("tptz:PTZConfiguration")) : fault(400, "Unknown PTZ configuration");
-                case "GetConfigurationOptions" -> CONFIG.equals(value(command, PTZ, "ConfigurationToken"))
-                    ? reply(operation, "<tptz:PTZConfigurationOptions>" + spaces("tt:Spaces")
+            String cfg = "tptz:PTZConfiguration";
+            return switch (op) {
+                case "GetServiceCapabilities" -> reply(op, "<tptz:Capabilities MoveStatus=\"true\" StatusPosition=\"true\"/>");
+                case "GetConfigurations" -> reply(op, port.heads().stream()
+                    .map(head -> configuration(cfg, head)).collect(Collectors.joining()));
+                case "GetConfiguration" -> reply(op, configuration(cfg, resolve(value(command, PTZ, "PTZConfigurationToken"), false)));
+                case "GetConfigurationOptions" -> {
+                    resolve(value(command, PTZ, "ConfigurationToken"), false);
+                    yield reply(op, "<tptz:PTZConfigurationOptions>" + spaces("tt:Spaces")
                         + "<tt:PTZTimeout><tt:Min>PT0.001S</tt:Min><tt:Max>PT30S</tt:Max></tt:PTZTimeout>"
-                        + "</tptz:PTZConfigurationOptions>") : fault(400, "Unknown PTZ configuration");
-                case "GetNodes" -> reply(operation, node("tptz:PTZNode"));
-                case "GetNode" -> NODE.equals(value(command, PTZ, "NodeToken"))
-                    ? reply(operation, node("tptz:PTZNode")) : fault(400, "Unknown PTZ node");
-                case "GetStatus" -> reply(operation, status());
-                case "AbsoluteMove" -> move(command, "Position", operation, false);
-                case "RelativeMove" -> move(command, "Translation", operation, true);
-                case "ContinuousMove" -> continuous(command);
-                case "Stop" -> stop(command);
-                case "GetPresets" -> reply(operation, presets());
-                case "SetPreset" -> setPreset(command);
-                case "GotoPreset" -> gotoPreset(command);
-                case "RemovePreset" -> removePreset(command);
-                default -> fault(400, "Operation not supported by this PTZ lab");
+                        + "</tptz:PTZConfigurationOptions>");
+                }
+                case "GetNodes" -> reply(op, port.heads().stream().map(this::node).collect(Collectors.joining()));
+                case "GetNode" -> reply(op, node(resolve(value(command, PTZ, "NodeToken"), true)));
+                default -> control(op, command, port.head(value(command, PTZ, "ProfileToken")));
             };
-        } catch (IllegalArgumentException ex) {
-            return fault(400, ex.getMessage());
+        } catch (IllegalArgumentException invalid) {
+            return fault(400, "Invalid PTZ parameter or unknown token");
+        } catch (IllegalStateException blocked) {
+            return fault(409, "PTZ operation not allowed in current state");
         }
     }
 
-    private void integrate(long now) {
-        if (velocity.idle()) return;
-        long end = now - motionEnd >= 0 ? motionEnd : now;
-        if (end - lastMotion > 0) {
-            double elapsed = (end - lastMotion) / 1_000_000_000d;
-            pose = pose.plus(velocity.times(elapsed)).bounded();
-            lastMotion = end;
+    private Reply control(String op, Element command, String head) {
+        String token = value(command, PTZ, "PresetToken").strip();
+        switch (op) {
+            case "GetStatus" -> {
+                var state = port.status(head);
+                return reply(op, "<tptz:PTZStatus>" + position("tt:Position", state.position()) + "<tt:MoveStatus>"
+                    + element("tt:PanTilt", state.panTiltMoving() ? "MOVING" : "IDLE")
+                    + element("tt:Zoom", state.zoomMoving() ? "MOVING" : "IDLE")
+                    + "</tt:MoveStatus>" + element("tt:UtcTime", Instant.now().toString()) + "</tptz:PTZStatus>");
+            }
+            case "AbsoluteMove" -> move(command, head, PtzPort.Mode.ABSOLUTE, "Position", ABS_PT, ABS_Z, Duration.ZERO);
+            case "RelativeMove" -> move(command, head, PtzPort.Mode.RELATIVE, "Translation", REL_PT, REL_Z, Duration.ZERO);
+            case "ContinuousMove" -> move(command, head, PtzPort.Mode.CONTINUOUS, "Velocity", CONT_PT, CONT_Z, timeout(command));
+            case "Stop" -> {
+                Element panTilt = child(command, PTZ, "PanTilt");
+                Element zoom = child(command, PTZ, "Zoom");
+                boolean all = panTilt == null && zoom == null;
+                port.stop(head, all || panTilt != null && flag(panTilt.getTextContent()),
+                    all || zoom != null && flag(zoom.getTextContent()));
+            }
+            case "GetPresets" -> {
+                var out = new StringBuilder();
+                for (var p : port.presets(head))
+                    out.append("<tptz:Preset token=\"").append(esc(p.token())).append("\">")
+                        .append(element("tt:Name", p.name())).append(position("tt:PTZPosition", p.position())).append("</tptz:Preset>");
+                return reply(op, out.toString());
+            }
+            case "SetPreset" -> {
+                String name = value(command, PTZ, "PresetName").strip();
+                if (name.length() > 80 || name.chars().anyMatch(c -> c < 32)) return fault(400, "Invalid PTZ preset name");
+                return reply(op, element("tptz:PresetToken", port.setPreset(head, token, name)));
+            }
+            case "GotoPreset" -> port.gotoPreset(head, token);
+            case "RemovePreset" -> port.removePreset(head, token);
+            default -> { return fault(400, "Operation not supported by this PTZ lab"); }
         }
-        if (end == motionEnd) {
-            velocity = new Pose(0, 0, 0);
-        } else {
-            velocity = new Pose(blocked(pose.pan, velocity.pan, -1, 1) ? 0 : velocity.pan,
-                blocked(pose.tilt, velocity.tilt, -1, 1) ? 0 : velocity.tilt,
-                blocked(pose.zoom, velocity.zoom, 0, 1) ? 0 : velocity.zoom);
-        }
+        return reply(op, "");
     }
 
-    private static boolean blocked(double position, double rate, double low, double high) {
-        return (position <= low && rate < 0) || (position >= high && rate > 0);
+    private void move(Element command, String head, PtzPort.Mode mode, String key,
+                      String ptSpace, String zoomSpace, Duration timeout) {
+        var v = vector(command, key, ptSpace, zoomSpace, mode == PtzPort.Mode.ABSOLUTE ? 0 : -1);
+        port.move(head, mode, v.pan, v.tilt, v.zoom, timeout);
     }
 
-    private Reply move(Element op, String vectorName, String operation, boolean relative) {
-        Vector v = vector(op, vectorName, relative ? REL_PT : ABS_PT, relative ? REL_Z : ABS_Z, relative ? -1 : 0);
-        pose = new Pose(
-            v.pan == null ? pose.pan : relative ? pose.pan + v.pan : v.pan,
-            v.tilt == null ? pose.tilt : relative ? pose.tilt + v.tilt : v.tilt,
-            v.zoom == null ? pose.zoom : relative ? pose.zoom + v.zoom : v.zoom).bounded();
-        velocity = new Pose(0, 0, 0);
-        return reply(operation, "");
-    }
-
-    private Reply continuous(Element op) {
-        Vector v = vector(op, "Velocity", CONT_PT, CONT_Z, -1);
-        Duration timeout;
+    private static Duration timeout(Element command) {
+        String raw = value(command, PTZ, "Timeout").strip();
         try {
-            String raw = value(op, PTZ, "Timeout").strip();
-            timeout = raw.isEmpty() ? Duration.ofSeconds(1) : Duration.parse(raw);
-        } catch (java.time.format.DateTimeParseException ex) {
+            Duration timeout = raw.isEmpty() ? Duration.ofSeconds(1) : Duration.parse(raw);
+            if (timeout.compareTo(Duration.ofMillis(1)) < 0 || timeout.compareTo(Duration.ofSeconds(30)) > 0)
+                throw new IllegalArgumentException("Invalid PTZ timeout");
+            return timeout;
+        } catch (java.time.format.DateTimeParseException | ArithmeticException ex) {
             throw new IllegalArgumentException("Invalid PTZ timeout");
         }
-        if (timeout.compareTo(Duration.ofMillis(1)) < 0 || timeout.compareTo(Duration.ofSeconds(30)) > 0)
-            throw new IllegalArgumentException("PTZ timeout must be between 1 ms and 30 seconds");
-        lastMotion = System.nanoTime();
-        motionEnd = lastMotion + timeout.toNanos();
-        velocity = new Pose(v.pan == null ? 0 : v.pan, v.tilt == null ? 0 : v.tilt, v.zoom == null ? 0 : v.zoom);
-        return reply("ContinuousMove", "");
     }
 
-    private Reply stop(Element command) {
-        Element panTilt = child(command, PTZ, "PanTilt");
-        Element zoom = child(command, PTZ, "Zoom");
-        boolean all = panTilt == null && zoom == null;
-        boolean pt = all || panTilt != null && flag(panTilt.getTextContent());
-        boolean z = all || zoom != null && flag(zoom.getTextContent());
-        velocity = new Pose(pt ? 0 : velocity.pan, pt ? 0 : velocity.tilt, z ? 0 : velocity.zoom);
-        return reply("Stop", "");
-    }
+    static String configuration(String tag) { return configuration(tag, ""); }
 
-    private String status() {
-        return "<tptz:PTZStatus>" + position("tt:Position", pose) + "<tt:MoveStatus>"
-            + element("tt:PanTilt", velocity.pan != 0 || velocity.tilt != 0 ? "MOVING" : "IDLE")
-            + element("tt:Zoom", velocity.zoom != 0 ? "MOVING" : "IDLE")
-            + "</tt:MoveStatus>" + element("tt:UtcTime", Instant.now().toString()) + "</tptz:PTZStatus>";
-    }
-
-    private String presets() {
-        var out = new StringBuilder();
-        presets.forEach((token, preset) -> out.append("<tptz:Preset token=\"").append(esc(token)).append("\">")
-            .append(element("tt:Name", preset.name)).append(position("tt:PTZPosition", preset.pose)).append("</tptz:Preset>"));
-        return out.toString();
-    }
-
-    private Reply setPreset(Element op) {
-        String token = value(op, PTZ, "PresetToken").strip();
-        String name = value(op, PTZ, "PresetName").strip();
-        if (name.length() > 80 || name.chars().anyMatch(c -> c < 32)) throw new IllegalArgumentException("Invalid PTZ preset name");
-        if (token.isEmpty()) {
-            if (presets.size() >= MAX_PRESETS) return fault(409, "PTZ preset limit reached");
-            token = "preset-" + UUID.randomUUID();
-            if (name.isEmpty()) name = "Preset " + (presets.size() + 1);
-        } else {
-            Preset old = presets.get(token);
-            if (old == null) return fault(400, "Unknown PTZ preset");
-            if (name.isEmpty()) name = old.name;
-        }
-        presets.put(token, new Preset(name, pose));
-        return reply("SetPreset", element("tptz:PresetToken", token));
-    }
-
-    private Reply gotoPreset(Element op) {
-        Preset preset = presets.get(value(op, PTZ, "PresetToken").strip());
-        if (preset == null) return fault(400, "Unknown PTZ preset");
-        pose = preset.pose;
-        velocity = new Pose(0, 0, 0);
-        return reply("GotoPreset", "");
-    }
-
-    private Reply removePreset(Element op) {
-        if (presets.remove(value(op, PTZ, "PresetToken").strip()) == null) return fault(400, "Unknown PTZ preset");
-        return reply("RemovePreset", "");
-    }
-
-    static String configuration(String tag) {
-        return "<" + tag + " token=\"" + CONFIG + "\"><tt:Name>Lab PTZ Head</tt:Name><tt:UseCount>2</tt:UseCount>"
-            + element("tt:NodeToken", NODE) + element("tt:DefaultAbsolutePantTiltPositionSpace", ABS_PT)
+    static String configuration(String tag, String head) {
+        return "<" + tag + " token=\"" + esc(configurationToken(head)) + "\"><tt:Name>Lab PTZ Head</tt:Name><tt:UseCount>2</tt:UseCount>"
+            + element("tt:NodeToken", nodeToken(head)) + element("tt:DefaultAbsolutePantTiltPositionSpace", ABS_PT)
             + element("tt:DefaultAbsoluteZoomPositionSpace", ABS_Z)
             + element("tt:DefaultRelativePanTiltTranslationSpace", REL_PT) + element("tt:DefaultRelativeZoomTranslationSpace", REL_Z)
             + element("tt:DefaultContinuousPanTiltVelocitySpace", CONT_PT) + element("tt:DefaultContinuousZoomVelocitySpace", CONT_Z)
             + "<tt:DefaultPTZTimeout>PT1S</tt:DefaultPTZTimeout></" + tag + ">";
     }
 
-    private static String node(String tag) {
-        return "<" + tag + " token=\"" + NODE + "\"><tt:Name>Lab PTZ Node</tt:Name>" + spaces("tt:SupportedPTZSpaces")
-            + "<tt:MaximumNumberOfPresets>" + MAX_PRESETS + "</tt:MaximumNumberOfPresets>"
+    private String node(String head) {
+        String tag = "tptz:PTZNode";
+        return "<" + tag + " token=\"" + esc(nodeToken(head)) + "\"><tt:Name>Lab PTZ Node</tt:Name>" + spaces("tt:SupportedPTZSpaces")
+            + "<tt:MaximumNumberOfPresets>" + port.maximumPresets() + "</tt:MaximumNumberOfPresets>"
             + "<tt:HomeSupported>false</tt:HomeSupported></" + tag + ">";
     }
 
@@ -201,9 +150,9 @@ final class OnvifPtz {
             + (axis2 ? "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange>" : "") + "</tt:" + tag + ">";
     }
 
-    private static String position(String tag, Pose pose) {
-        return "<" + tag + "><tt:PanTilt x=\"" + pose.pan + "\" y=\"" + pose.tilt + "\" space=\"" + ABS_PT
-            + "\"/><tt:Zoom x=\"" + pose.zoom + "\" space=\"" + ABS_Z + "\"/></" + tag + ">";
+    private static String position(String tag, PtzPort.Position pose) {
+        return "<" + tag + "><tt:PanTilt x=\"" + pose.pan() + "\" y=\"" + pose.tilt() + "\" space=\"" + ABS_PT
+            + "\"/><tt:Zoom x=\"" + pose.zoom() + "\" space=\"" + ABS_Z + "\"/></" + tag + ">";
     }
 
     private static Vector vector(Element op, String name, String ptSpace, String zSpace, double minZoom) {
@@ -242,12 +191,5 @@ final class OnvifPtz {
         return success("<tptz:" + name + "Response>" + content + "</tptz:" + name + "Response>");
     }
 
-    private record Preset(String name, Pose pose) {}
     private record Vector(Double pan, Double tilt, Double zoom) {}
-    private record Pose(double pan, double tilt, double zoom) {
-        Pose bounded() { return new Pose(Math.max(-1, Math.min(1, pan)), Math.max(-1, Math.min(1, tilt)), Math.max(0, Math.min(1, zoom))); }
-        Pose plus(Pose p) { return new Pose(pan + p.pan, tilt + p.tilt, zoom + p.zoom); }
-        Pose times(double factor) { return new Pose(pan * factor, tilt * factor, zoom * factor); }
-        boolean idle() { return pan == 0 && tilt == 0 && zoom == 0; }
-    }
 }

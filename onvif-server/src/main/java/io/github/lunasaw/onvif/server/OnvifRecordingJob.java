@@ -72,6 +72,43 @@ final class OnvifRecordingJob implements AutoCloseable {
         return success("<trc:SetRecordingJobModeResponse/>");
     }
 
+    static Reply dispatch(RecordingProvider provider, Element op) {
+        if (!(tag(op, RECORDING, "GetRecordingJobs") || tag(op, RECORDING, "GetRecordingJobConfiguration")
+                || tag(op, RECORDING, "GetRecordingJobState") || tag(op, RECORDING, "SetRecordingJobMode"))) return null;
+        var jobs = java.util.List.copyOf(provider.jobs());
+        if (jobs.size() > 256 || jobs.stream().map(RecordingProvider.Job::token).distinct().count() != jobs.size())
+            return fault(500, "Invalid recording jobs");
+        if (tag(op, RECORDING, "GetRecordingJobs")) {
+            var body = new StringBuilder("<trc:GetRecordingJobsResponse>");
+            for (var job : jobs) {
+                body.append("<trc:JobItem>").append(element("tt:JobToken", job.token()))
+                    .append(jobConfig("tt:JobConfiguration", job)).append("</trc:JobItem>");
+            }
+            return success(body.append("</trc:GetRecordingJobsResponse>").toString());
+        }
+        String token = value(op, RECORDING, "JobToken");
+        var job = jobs.stream().filter(j -> j.token().equals(token)).findFirst().orElse(null);
+        if (job == null) return fault(400, "Unknown recording job token");
+        if (tag(op, RECORDING, "GetRecordingJobConfiguration")) {
+            return success("<trc:GetRecordingJobConfigurationResponse>" + jobConfig("trc:JobConfiguration", job)
+                + "</trc:GetRecordingJobConfigurationResponse>");
+        }
+        if (tag(op, RECORDING, "GetRecordingJobState")) {
+            return success("<trc:GetRecordingJobStateResponse><trc:State>"
+                + element("tt:RecordingToken", job.recordingToken()) + element("tt:State", job.state().name())
+                + "</trc:State></trc:GetRecordingJobStateResponse>");
+        }
+        String mode = value(op, RECORDING, "Mode");
+        if (!"Active".equals(mode) && !"Idle".equals(mode)) return fault(400, "Invalid recording job mode");
+        provider.setMode(job, "Active".equals(mode));
+        return success("<trc:SetRecordingJobModeResponse/>");
+    }
+
+    private static String jobConfig(String name, RecordingProvider.Job job) {
+        return "<" + name + ">" + element("tt:RecordingToken", job.recordingToken())
+            + element("tt:Mode", job.enabled() ? "Active" : "Idle") + "<tt:Priority>0</tt:Priority></" + name + ">";
+    }
+
     private String jobConfig(String name) {
         return "<" + name + ">" + element("tt:RecordingToken", OnvifReplay.TOKEN)
             + element("tt:Mode", recorder != null ? "Active" : "Idle")

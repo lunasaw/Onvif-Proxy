@@ -85,3 +85,7 @@ python3 scripts/load.py
 ```
 
 控制验收用独立 Client 和 Server 进程。压测在 Linux 回环网段执行，输出 1／8／32 并发的吞吐、延迟、失败计数和两个进程的 RSS。详细数据及边界见 [压测和内存报告](docs/reports/load-and-memory.md)。不把这些回环指标当作真实摄像头或跨网性能。
+
+## Device provider API
+
+See [device providers and offline contract checks](docs/provider-contracts.md) for the optional shared transport, camera state, discovery, media, events and recording APIs.

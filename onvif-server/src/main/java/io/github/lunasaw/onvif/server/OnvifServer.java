@@ -20,6 +20,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
+import java.util.List;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
@@ -43,7 +44,9 @@ public final class OnvifServer implements AutoCloseable {
     private static final String GROUP = "239.255.255.250";
     private static final int MULTICAST_PORT = 3702;
     private static final Set<String> METHODS =
-        Set.of("GetDeviceInformation", "GetServices", "GetCapabilities", "GetSystemDateAndTime", "GetProfiles", "GetStreamUri",
+        Set.of("GetScopes", "GetNetworkInterfaces", "SetNetworkInterfaces", "SystemReboot", "GetProfile", "GetSnapshotUri",
+            "GetVideoEncoderConfigurations", "GetVideoEncoderConfiguration", "GetVideoEncoderConfigurationOptions",
+            "SetVideoEncoderConfiguration", "GetOptions", "GetImagingSettings", "SetImagingSettings", "GetDeviceInformation", "GetServices", "GetCapabilities", "GetSystemDateAndTime", "GetProfiles", "GetStreamUri",
             "GetServiceCapabilities", "GetConfigurations", "GetConfiguration", "GetConfigurationOptions", "GetNodes", "GetNode",
             "GetStatus", "AbsoluteMove", "RelativeMove", "ContinuousMove", "Stop", "GetPresets", "SetPreset", "GotoPreset",
             "RemovePreset", "GetEventProperties", "CreatePullPointSubscription", "PullMessages", "Renew", "Unsubscribe", "SetSynchronizationPoint",
@@ -92,6 +95,24 @@ public final class OnvifServer implements AutoCloseable {
         @Override public String toString() { return "ONVIF camera server configuration (credentials and source URLs redacted)"; }
     }
 
+    /** Explicit device identity; the embedding application owns uniqueness and persistence. */
+    public record Identity(UUID endpointId, String serialNumber) {
+        public Identity {
+            if (endpointId == null || (endpointId.getMostSignificantBits() == 0
+                    && endpointId.getLeastSignificantBits() == 0)) {
+                throw new IllegalArgumentException("A non-nil ONVIF endpoint UUID is required");
+            }
+            if (serialNumber == null || !serialNumber.matches("[A-Za-z0-9_.-]{1,128}")) {
+                throw new IllegalArgumentException("ONVIF serial must contain 1 to 128 letters, digits, underscores, dots or hyphens");
+            }
+        }
+
+        private static Identity random() {
+            UUID id = UUID.randomUUID();
+            return new Identity(id, id.toString().substring(24));
+        }
+    }
+
     private final Config config;
     private final Consumer<String> events;
     private final HttpServer http;
@@ -99,24 +120,83 @@ public final class OnvifServer implements AutoCloseable {
     private final ThreadPoolExecutor workers;
     private final Thread listener;
     private final AtomicBoolean closed = new AtomicBoolean();
-    private final String cameraId = UUID.randomUUID().toString();
+    private final Identity identity;
     private final String address;
-    private final OnvifPtz ptz = new OnvifPtz();
+    private final String pathPrefix;
+    record SharedEndpoint(int httpPort, Consumer<OnvifServer> release) {}
+    private final SharedEndpoint group;
+    private final int groupDiscoveryPort;
+    public record Extensions(PtzPort ptz, EventSource events, RecordingProvider recordings, MediaProvider media,
+                             DeviceManagement device, URI publishedOrigin, List<String> scopes, boolean announce, boolean digest) {
+        public static final Extensions DEFAULT = new Extensions(null, null, null, null, null, null, List.of(), false, false);
+        public Extensions {
+            scopes = List.copyOf(scopes);
+            if (publishedOrigin != null && (!"http".equals(publishedOrigin.getScheme()) || publishedOrigin.getPort() < 1
+                    || publishedOrigin.getPort() > 65535 || publishedOrigin.getRawUserInfo() != null || publishedOrigin.getHost() == null
+                    || !publishedOrigin.getRawPath().isEmpty() || publishedOrigin.getRawQuery() != null || publishedOrigin.getRawFragment() != null))
+                throw new IllegalArgumentException("Expected literal HTTP origin");
+        }
+    }
+
+    private final Extensions extensions;
+    private final String local;
+    private final DiscoveryMetadata metadata;
+    private final DigestAccess digest;
+    private final OnvifMedia media;
+    private final OnvifPtz ptz;
     private final OnvifEvents notification;
     private final OnvifReplay replay;
     private final Map<String, Long> nonces = new HashMap<>();
 
-    private OnvifServer(Config config, Consumer<String> events) throws IOException {
+    OnvifServer(Config config, Identity identity, Consumer<String> events, SharedEndpoint group, int groupDiscoveryPort, Extensions extensions)
+            throws IOException {
         this.config = config;
+        this.identity = identity;
         this.events = events;
+        this.group = group;
+        this.groupDiscoveryPort = groupDiscoveryPort;
+        this.pathPrefix = group == null ? "" : "/cameras/" + identity.endpointId();
         InetAddress ip = localAddress(config.bind());
-        this.http = HttpServer.create(new InetSocketAddress(ip, config.httpPort()), 64);
-        this.address = "http://" + config.bind() + ":" + http.getAddress().getPort();
-        this.notification = new OnvifEvents(address);
-        this.replay = new OnvifReplay(config.replayRtsp(), address + DEVICE_PATH, config.archiveStart(), config.archiveEnd(), config.recordingDirectory());
+        this.extensions = Objects.requireNonNull(extensions);
+        if (extensions.announce && !config.multicast() || extensions.recordings != null
+                && (config.replayRtsp() != null || config.recordingDirectory() != null))
+            throw new IllegalArgumentException("Incompatible discovery or recording mode");
+        if (extensions.publishedOrigin != null && (localAddress(extensions.publishedOrigin.getHost()).isLoopbackAddress()
+                != ip.isLoopbackAddress() || !ip.isLoopbackAddress() && config.username() == null))
+            throw new IllegalArgumentException("Publication outside configured network boundary");
+        this.metadata = new DiscoveryMetadata(identity.endpointId(), extensions.scopes);
+        this.digest = extensions.digest ? new DigestAccess(config, identity.endpointId()) : null;
+        this.ptz = new OnvifPtz(extensions.ptz);
+        this.http = group == null ? HttpServer.create(new InetSocketAddress(ip, config.httpPort()), 64) : null;
+        this.local = "http://" + config.bind() + ":" + (group == null ? http.getAddress().getPort() : group.httpPort()) + pathPrefix;
+        this.address = extensions.publishedOrigin == null ? local : extensions.publishedOrigin.toASCIIString() + pathPrefix;
+        this.media = extensions.media == null ? null : new OnvifMedia(extensions.media, address, config.bind());
+        try {
+            this.notification = new OnvifEvents(address, extensions.events);
+            try {
+                this.replay = extensions.recordings != null
+                    ? new OnvifReplay(extensions.recordings, address + DEVICE_PATH, config.username() != null)
+                    : new OnvifReplay(config.replayRtsp(), address + DEVICE_PATH, config.archiveStart(),
+                        config.archiveEnd(), config.recordingDirectory());
+            } catch (RuntimeException failure) {
+                notification.close();
+                throw failure;
+            }
+        } catch (RuntimeException failure) {
+            if (http != null) http.stop(0);
+            throw failure;
+        }
+        if (group != null) {
+            this.discovery = null;
+            this.workers = null;
+            this.listener = null;
+            return;
+        }
         try {
             this.discovery = openDiscovery(config, ip);
         } catch (IOException | RuntimeException ex) {
+            notification.close();
+            replay.close();
             http.stop(0);
             throw ex;
         }
@@ -124,6 +204,11 @@ public final class OnvifServer implements AutoCloseable {
             task -> daemon(task, "onvif-lab-http"));
         http.setExecutor(workers);
         http.createContext(DEVICE_PATH, this::handle);
+        if (media != null) {
+            http.createContext(OnvifMedia.SECOND, this::handle);
+            http.createContext(OnvifMedia.IMAGE, this::handle);
+            http.createContext(OnvifMedia.JPEG, this::handle);
+        }
         http.createContext(MEDIA_PATH, this::handle);
         http.createContext(PTZ_PATH, this::handle);
         http.createContext(OnvifEvents.PATH, this::handle);
@@ -136,10 +221,21 @@ public final class OnvifServer implements AutoCloseable {
     }
 
     public static OnvifServer start(Config config, Consumer<String> events) throws IOException {
-        OnvifServer server = new OnvifServer(Objects.requireNonNull(config), Objects.requireNonNull(events));
+        return start(config, Identity.random(), events);
+    }
+
+    /** Starts a device whose endpoint UUID and serial survive listener restarts. */
+    public static OnvifServer start(Config config, Identity identity, Consumer<String> events) throws IOException {
+        return start(config, identity, events, Extensions.DEFAULT);
+    }
+
+    public static OnvifServer start(Config config, Identity identity, Consumer<String> events, Extensions extensions) throws IOException {
+        OnvifServer server = new OnvifServer(Objects.requireNonNull(config), Objects.requireNonNull(identity),
+            Objects.requireNonNull(events), null, 0, extensions);
         try {
             server.http.start();
             server.listener.start();
+            server.announce(true);
             return server;
         } catch (RuntimeException ex) {
             server.close();
@@ -147,9 +243,29 @@ public final class OnvifServer implements AutoCloseable {
         }
     }
 
+    public URI localEndpoint() { return URI.create(local + DEVICE_PATH); }
+    public int subscriptionCount() { return notification.subscriptionCount(); }
+    public long droppedCount() { return notification.droppedCount(); }
+    public void updateScopes(List<String> scopes) {
+        if (closed.get()) throw new IllegalStateException("Closed");
+        if (metadata.update(scopes)) announce(true);
+    }
+
+    private void announce(boolean hello) {
+        if (!extensions.announce) return;
+        byte[] notice = metadata.notice(hello, endpoint());
+        try {
+            discovery.send(new DatagramPacket(notice, notice.length, InetAddress.getByName(GROUP), MULTICAST_PORT));
+        } catch (IOException e) {
+            emit("{\"event\":\"error\",\"operation\":\"announcement\"}");
+        }
+    }
+
     public URI endpoint() { return URI.create(address + DEVICE_PATH); }
     public String discoveryHost() { return config.multicast() ? GROUP : config.bind(); }
-    public int discoveryPort() { return discovery.getLocalPort(); }
+    public int discoveryPort() { return group == null ? discovery.getLocalPort() : groupDiscoveryPort; }
+
+    String groupContext() { return pathPrefix + "/"; }
 
     private static DatagramSocket openDiscovery(Config config, InetAddress ip) throws IOException {
         if (!config.multicast()) return new DatagramSocket(new InetSocketAddress(ip, config.discoveryPort()));
@@ -169,10 +285,19 @@ public final class OnvifServer implements AutoCloseable {
         }
     }
 
-    private void handle(HttpExchange exchange) throws IOException {
+    void handle(HttpExchange exchange) throws IOException {
         try (exchange) {
-            String path = exchange.getRequestURI().getPath();
-            if (!(DEVICE_PATH.equals(path) || MEDIA_PATH.equals(path) || PTZ_PATH.equals(path) || OnvifEvents.acceptsPath(path) || replay.acceptsPath(path))) {
+            String rawPath = exchange.getRequestURI().getRawPath();
+            if (closed.get() || !rawPath.startsWith(pathPrefix + "/")) {
+                exchange.sendResponseHeaders(404, -1);
+                return;
+            }
+            String path = rawPath.substring(pathPrefix.length());
+            if (media != null && path.startsWith(OnvifMedia.JPEG)) {
+                media.snapshot(exchange, path);
+                return;
+            }
+            if (!(media != null && (OnvifMedia.SECOND.equals(path) || OnvifMedia.IMAGE.equals(path)) || DEVICE_PATH.equals(path) || MEDIA_PATH.equals(path) || PTZ_PATH.equals(path) || OnvifEvents.acceptsPath(path) || replay.acceptsPath(path))) {
                 exchange.sendResponseHeaders(404, -1);
                 return;
             }
@@ -194,9 +319,13 @@ public final class OnvifServer implements AutoCloseable {
                     } else {
                         operationName = METHODS.contains(op.getLocalName()) ? op.getLocalName() : "Unsupported";
                         boolean readableClock = DEVICE_PATH.equals(path) && tag(op, DEVICE, "GetSystemDateAndTime");
-                        reply = readableClock || authentic(root) ? dispatch(path, op) : fault(401, "NotAuthorized");
+                        reply = readableClock || (digest == null ? authentic(root) : digest.authorize(exchange)) ? dispatch(path, op) : fault(401, "NotAuthorized");
                     }
                 }
+            } catch (IllegalArgumentException | ArithmeticException ex) {
+                reply = fault(400, "Invalid argument");
+            } catch (RuntimeException ex) {
+                reply = fault(500, "Device unavailable");
             } catch (IOException | SAXException ex) {
                 reply = fault(400, "Invalid SOAP request");
             }
@@ -207,10 +336,16 @@ public final class OnvifServer implements AutoCloseable {
             exchange.getResponseHeaders().set("Cache-Control", "no-store");
             exchange.sendResponseHeaders(reply.status(), payload.length);
             exchange.getResponseBody().write(payload);
+            if (reply.status() == 200 && "SystemReboot".equals(operationName) && DEVICE_PATH.equals(path)) {
+                exchange.getResponseBody().close();
+                extensions.device.reboot();
+            }
         }
     }
 
     private Reply dispatch(String path, Element op) {
+        if (media != null && (MEDIA_PATH.equals(path) || OnvifMedia.SECOND.equals(path) || OnvifMedia.IMAGE.equals(path)))
+            return media.dispatch(path, op);
         if (PTZ_PATH.equals(path)) return ptz.dispatch(op);
         if (OnvifEvents.acceptsPath(path)) return notification.dispatch(path, op);
         if (replay.acceptsPath(path)) return replay.dispatch(path, op);
@@ -219,15 +354,18 @@ public final class OnvifServer implements AutoCloseable {
             if (tag(op, DEVICE, "GetDeviceInformation")) return success(
                 "<tds:GetDeviceInformationResponse>" + element("tds:Manufacturer", "Voglander Lab")
                     + element("tds:Model", config.cameraName()) + element("tds:FirmwareVersion", "1.0")
-                    + element("tds:SerialNumber", cameraId.substring(cameraId.length() - 12))
+                    + element("tds:SerialNumber", identity.serialNumber())
                     + element("tds:HardwareId", "ONVIF-MEDIA1-LAB") + "</tds:GetDeviceInformationResponse>");
             if (tag(op, DEVICE, "GetServices")) return success(
                 "<tds:GetServicesResponse>" + service(DEVICE, DEVICE_PATH) + service(MEDIA, MEDIA_PATH) + service(PTZ, PTZ_PATH)
+                    + (media == null ? "" : service(MEDIA2, OnvifMedia.SECOND) + service(IMAGING, OnvifMedia.IMAGE))
                     + service(EVENTS, OnvifEvents.PATH) + (replay.enabled()
                         ? service(RECORDING, OnvifReplay.RECORDING_PATH) + service(REPLAY, OnvifReplay.REPLAY_PATH) : "")
                     + (replay.searchEnabled() ? service(SEARCH, OnvifRecordingSearch.PATH) : "")
                     + "</tds:GetServicesResponse>");
             if (tag(op, DEVICE, "GetCapabilities")) return success(capabilities(op));
+            if (tag(op, DEVICE, "GetScopes")) return metadata.read();
+            if (extensions.device != null) return NetworkService.dispatch(extensions.device, op);
         }
         if (MEDIA_PATH.equals(path)) {
             if (tag(op, MEDIA, "GetProfiles")) return success("<trt:GetProfilesResponse>"
@@ -260,6 +398,8 @@ public final class OnvifServer implements AutoCloseable {
                     + "<tt:WSPullPointSupport>true</tt:WSPullPointSupport><tt:WSPausableSubscriptionManagerInterfaceSupport>false"
                     + "</tt:WSPausableSubscriptionManagerInterfaceSupport></tt:Events>");
         }
+        if (media != null && (all || "Imaging".equals(category)))
+            body.append("<tt:Imaging>").append(element("tt:XAddr", address + OnvifMedia.IMAGE)).append("</tt:Imaging>");
         if (all || "Media".equals(category)) {
             body.append("<tt:Media>").append(element("tt:XAddr", address + MEDIA_PATH)).append("</tt:Media>");
         }
@@ -297,7 +437,7 @@ public final class OnvifServer implements AutoCloseable {
             + "<tds:Version><tt:Major>2</tt:Major><tt:Minor>0</tt:Minor></tds:Version></tds:Service>";
     }
 
-    private static String profile(String token, String name, int width, int height, int fps) {
+    private String profile(String token, String name, int width, int height, int fps) {
         return "<trt:Profiles token=\"" + token + "\" fixed=\"true\">" + element("tt:Name", name)
             + "<tt:VideoEncoderConfiguration token=\"encoder-" + token + "\">"
             + element("tt:Name", name + " H.264") + "<tt:UseCount>1</tt:UseCount><tt:Encoding>H264</tt:Encoding>"
@@ -308,7 +448,7 @@ public final class OnvifServer implements AutoCloseable {
             + "<tt:Multicast><tt:Address><tt:Type>IPv4</tt:Type><tt:IPv4Address>0.0.0.0</tt:IPv4Address></tt:Address>"
             + "<tt:Port>0</tt:Port><tt:TTL>1</tt:TTL><tt:AutoStart>false</tt:AutoStart></tt:Multicast>"
             + "<tt:SessionTimeout>PT60S</tt:SessionTimeout></tt:VideoEncoderConfiguration>"
-            + OnvifPtz.configuration("tt:PTZConfiguration") + "</trt:Profiles>";
+            + OnvifPtz.configuration("tt:PTZConfiguration", extensions.ptz == null ? "" : extensions.ptz.head(token)) + "</trt:Profiles>";
     }
 
     private boolean authentic(Element root) {
@@ -359,29 +499,16 @@ public final class OnvifServer implements AutoCloseable {
         }
     }
 
+    byte[] groupProbe(byte[] payload) throws IOException, SAXException {
+        return closed.get() ? null : probe(payload);
+    }
+
+    void groupProbeSent() {
+        emit("{\"event\":\"discovery\",\"operation\":\"ProbeMatches\",\"success\":true}");
+    }
+
     private byte[] probe(byte[] payload) throws IOException, SAXException {
-        Element root = parse(payload);
-        Element probe = operation(root);
-        String ns = probe == null ? "" : probe.getNamespaceURI();
-        if (!(DISCOVERY.equals(ns) || DISCOVERY11.equals(ns)) || !tag(probe, ns, "Probe")) return null;
-        String addressing = DISCOVERY.equals(ns) ? WSA : WSA10;
-        Element header = child(root, S, "Header");
-        String requestId = value(header, addressing, "MessageID");
-        if (requestId.isBlank() || requestId.length() > 128 || !(ns + "/Probe").equals(value(header, addressing, "Action"))) return null;
-        if (!value(probe, ns, "Scopes").isBlank()) return null; // This fixture does not advertise scope matching.
-        String types = value(probe, ns, "Types").strip();
-        if (!types.isEmpty() && Arrays.stream(types.split("\\s+")).noneMatch(t ->
-                t.equals("Device") || t.endsWith(":Device") || t.equals("NetworkVideoTransmitter") || t.endsWith(":NetworkVideoTransmitter"))) return null;
-        return xml("<s:Envelope xmlns:s=\"" + S + "\" xmlns:a=\"" + addressing + "\" xmlns:d=\"" + ns
-            + "\" xmlns:dn=\"http://www.onvif.org/ver10/network/wsdl\"><s:Header>"
-            + element("a:MessageID", "urn:uuid:" + UUID.randomUUID()) + element("a:RelatesTo", requestId)
-            + element("a:Action", ns + "/ProbeMatches") + "</s:Header><s:Body><d:ProbeMatches><d:ProbeMatch>"
-            + "<a:EndpointReference>" + element("a:Address", "urn:uuid:" + cameraId) + "</a:EndpointReference>"
-            + "<d:Types>dn:NetworkVideoTransmitter</d:Types>"
-            + "<d:Scopes>onvif://www.onvif.org/type/NetworkVideoTransmitter onvif://www.onvif.org/name/Voglander-Lab "
-            + "onvif://www.onvif.org/hardware/ONVIF-MEDIA1-LAB</d:Scopes>"
-            + element("d:XAddrs", endpoint().toString()) + "<d:MetadataVersion>1</d:MetadataVersion>"
-            + "</d:ProbeMatch></d:ProbeMatches></s:Body></s:Envelope>");
+        return metadata.reply(parse(payload), endpoint());
     }
 
     private static boolean validPort(int port) { return port >= 0 && port <= 65535; }
@@ -406,7 +533,7 @@ public final class OnvifServer implements AutoCloseable {
         }
     }
 
-    private static void source(URI source, String bind) {
+    static void source(URI source, String bind) {
         if (source == null || !"rtsp".equals(source.getScheme()) || !bind.equals(source.getHost())
                 || source.getRawUserInfo() != null || source.getRawFragment() != null
                 || source.getPort() == 0 || source.getPort() > 65535 || source.getRawPath() == null || source.getRawPath().isBlank()
@@ -427,16 +554,23 @@ public final class OnvifServer implements AutoCloseable {
 
     @Override public void close() {
         if (!closed.compareAndSet(false, true)) return;
-        discovery.close();
+        if (group == null) {
+            announce(false);
+            discovery.close();
+            http.stop(0);
+            workers.shutdownNow();
+        } else {
+            group.release.accept(this);
+        }
         notification.close();
-        http.stop(0);
-        workers.shutdownNow();
         replay.close();
         synchronized (nonces) {
             nonces.clear();
         }
-        try { listener.join(1000); }
-        catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+        if (listener != null) {
+            try { listener.join(1000); }
+            catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+        }
     }
 
 }
