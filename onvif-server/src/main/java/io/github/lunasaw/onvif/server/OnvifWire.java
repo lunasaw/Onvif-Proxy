@@ -19,6 +19,8 @@ final class OnvifWire {
     static final String S = "http://www.w3.org/2003/05/soap-envelope";
     static final String DEVICE = "http://www.onvif.org/ver10/device/wsdl";
     static final String MEDIA = "http://www.onvif.org/ver10/media/wsdl";
+    static final String MEDIA2 = "http://www.onvif.org/ver20/media/wsdl";
+    static final String IMAGING = "http://www.onvif.org/ver20/imaging/wsdl";
     static final String PTZ = "http://www.onvif.org/ver20/ptz/wsdl";
     static final String EVENTS = "http://www.onvif.org/ver10/events/wsdl";
     static final String WSN = "http://docs.oasis-open.org/wsn/b-2";
@@ -92,7 +94,7 @@ final class OnvifWire {
 
     static String envelope(String body) {
         return "<?xml version=\"1.0\" encoding=\"UTF-8\"?><s:Envelope xmlns:s=\"" + S + "\" xmlns:tds=\"" + DEVICE
-            + "\" xmlns:trt=\"" + MEDIA + "\" xmlns:tt=\"" + TYPES + "\" xmlns:tptz=\"" + PTZ
+            + "\" xmlns:tr2=\"" + MEDIA2 + "\" xmlns:timg=\"" + IMAGING + "\" xmlns:trt=\"" + MEDIA + "\" xmlns:tt=\"" + TYPES + "\" xmlns:tptz=\"" + PTZ
             + "\" xmlns:tev=\"" + EVENTS + "\" xmlns:wsnt=\"" + WSN + "\" xmlns:wsa=\"" + WSA10
             + "\" xmlns:tns1=\"" + TOPIC + "\" xmlns:trc=\"" + RECORDING + "\" xmlns:trp=\"" + REPLAY + "\" xmlns:tse=\"" + SEARCH + "\"><s:Body>" + body + "</s:Body></s:Envelope>";
     }

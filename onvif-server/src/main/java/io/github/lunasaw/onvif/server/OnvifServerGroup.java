@@ -63,6 +63,11 @@ public final class OnvifServerGroup implements AutoCloseable {
     /** Starts one independent camera with its own UDP port and a UUID-prefixed SOAP route. */
     public synchronized OnvifServer start(OnvifServer.Config config, OnvifServer.Identity identity, Consumer<String> events)
             throws IOException {
+        return start(config, identity, events, OnvifServer.Extensions.DEFAULT);
+    }
+
+    public synchronized OnvifServer start(OnvifServer.Config config, OnvifServer.Identity identity, Consumer<String> events,
+                                           OnvifServer.Extensions extensions) throws IOException {
         Objects.requireNonNull(config);
         Objects.requireNonNull(identity);
         Objects.requireNonNull(events);
@@ -80,7 +85,7 @@ public final class OnvifServerGroup implements AutoCloseable {
             channel.configureBlocking(false);
             channel.bind(new InetSocketAddress(BIND, config.discoveryPort()));
             int port = ((InetSocketAddress) channel.getLocalAddress()).getPort();
-            server = new OnvifServer(config, identity, events, this, port);
+            server = new OnvifServer(config, identity, events, new OnvifServer.SharedEndpoint(httpPort(), this::remove), port, extensions);
             http.createContext(server.groupContext(), server::handle);
             cameras.put(server, new Camera(identity.endpointId(), identity.serialNumber(), channel));
             channel.register(discovery, SelectionKey.OP_READ, server);

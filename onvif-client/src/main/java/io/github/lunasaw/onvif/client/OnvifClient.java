@@ -61,7 +61,13 @@ public final class OnvifClient {
 
     public OnvifClient() { this(Duration.ofSeconds(4)); }
 
-    public OnvifClient(Duration timeout) {
+    private final boolean digest;
+
+    public OnvifClient(Duration timeout) { this(timeout, false); }
+
+    /** Explicit HTTP Digest mode. No WS-Security credentials are emitted in this mode. */
+    public OnvifClient(Duration timeout, boolean digest) {
+        this.digest = digest;
         if (timeout == null || timeout.isNegative() || timeout.isZero() || timeout.compareTo(Duration.ofSeconds(30)) > 0) {
             throw new IllegalArgumentException("Timeout must be positive and no more than 30 seconds");
         }
@@ -179,24 +185,16 @@ public final class OnvifClient {
     Element call(URI uri, String ns, String operation, String payload, String addressing, String action, Credentials credentials)
             throws IOException, InterruptedException {
         String body = "<s:Envelope xmlns:s=\"" + SOAP + "\" xmlns:m=\"" + ns
-            + "\" xmlns:tt=\"" + TYPES + "\">" + security(credentials, addressing)
+            + "\" xmlns:tt=\"" + TYPES + "\">" + security(digest ? null : credentials, addressing)
             + "<s:Body><m:" + operation + ">" + payload + "</m:" + operation + "></s:Body></s:Envelope>";
         var request = HttpRequest.newBuilder(controlEndpoint(uri)).timeout(timeout)
             .header("Content-Type", "application/soap+xml; charset=utf-8; action=\"" + action + "\"")
             .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8)).build();
-        var future = http.sendAsync(request, ignored -> new BoundedBody(RESPONSE_LIMIT));
-        final java.net.http.HttpResponse<byte[]> response;
-        try {
-            response = future.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
-        } catch (TimeoutException error) {
-            future.cancel(true);
-            throw new java.net.http.HttpTimeoutException("ONVIF HTTP deadline exceeded");
-        } catch (InterruptedException error) {
-            future.cancel(true);
-            throw error;
-        } catch (ExecutionException error) {
-            if (error.getCause() instanceof IOException ioe) throw ioe;
-            throw new IOException("ONVIF HTTP request failed", error.getCause());
+        var response = send(request);
+        if (digest && credentials != null && response.statusCode() == 401) {
+            String challenge = response.headers().firstValue("WWW-Authenticate").orElse("");
+            String header = DigestHeader.create(challenge, credentials, request.uri());
+            response = send(HttpRequest.newBuilder(request, (key, val) -> true).header("Authorization", header).build());
         }
         int status = response.statusCode();
         if (status == 401 || status == 403) throw new OnvifException(status, "Camera authentication denied");
@@ -241,6 +239,24 @@ public final class OnvifClient {
     private static URI parseUri(String value, String error) throws OnvifException {
         try { return URI.create(value); }
         catch (IllegalArgumentException ex) { throw new OnvifException(200, error); }
+    }
+
+    private java.net.http.HttpResponse<byte[]> send(HttpRequest request) throws IOException, InterruptedException {
+        var future = http.sendAsync(request, ignored -> new BoundedBody(RESPONSE_LIMIT));
+        final java.net.http.HttpResponse<byte[]> response;
+        try {
+            response = future.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+        } catch (TimeoutException error) {
+            future.cancel(true);
+            throw new java.net.http.HttpTimeoutException("ONVIF HTTP deadline exceeded");
+        } catch (InterruptedException error) {
+            future.cancel(true);
+            throw error;
+        } catch (ExecutionException error) {
+            if (error.getCause() instanceof IOException ioe) throw ioe;
+            throw new IOException("ONVIF HTTP request failed", error.getCause());
+        }
+        return response;
     }
 
     private static String security(Credentials auth, String addressing) {
