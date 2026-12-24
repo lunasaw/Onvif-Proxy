@@ -7,6 +7,13 @@ description: 用于 ONVIF 客户端、设备端、SOAP 动作、能力声明、P
 
 结合[公共协作流程](../contract-collaboration/SKILL.md)，核对[能力对照表](../../../docs/parity-matrix.md)与[Provider 契约](../../../docs/provider-contracts.md)。从仓库根执行验证。
 
+## 新环境依赖与基线
+
+配合 `$voglander-workflow` 的公共预检，在本仓全新环境中按需补齐以下本仓专属依赖：
+
+- **构建与校验**：JDK 17+（编译参数 `maven.compiler.release=17`）、Maven 3.9+、Bash（按需 Python 3 运行仓库内 smoke 脚本）；仅涉及配套 HTTP 接口或 JSON Mock 评审时按 `$voglander-workflow` 补齐 `apifox-cli@2.2.12` 与鉴权。
+- **离线基线命令**：`bash scripts/mock-contracts.sh`（纯 JDK 17 内存验证客户端、服务端与 Provider，不监听端口、不连摄像机）及 `mvn -B test` / `mvn -B verify`。
+
 ## 先确定契约
 
 1. 区分 `onvif-client` 发起和解析请求、`onvif-server` 暴露动作与设备状态、消费方实现 Provider 的职责。记录服务版本、命名空间、Action、端点、设备与 Profile 标识、请求和响应、SOAP Fault 及超时。说明可选字段、默认行为及旧构造器兼容性。
