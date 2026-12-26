@@ -15,3 +15,24 @@ Java 17. The existing server factories keep the single-camera fixture. Applicati
 Use `scripts/mock-contracts.sh` from this checkout to compile the sources and run CameraContract, SharedControlsContract and RecordingProviderCheck without sockets, credentials from the environment, files containing media or device processes. These tests use synthetic in-memory exchanges and providers. They cover serialized operations and observable state. The JPEG fixture is an opaque byte sequence. There is no claim of video decoding, external interoperability or load capacity.
 
 Service references are the ONVIF [network interface specifications](https://www.onvif.org/profiles/specifications/) for Device Management, Media, Media2, Imaging, PTZ, Events, Recording, Search and Replay. Only the operations and ranges described here are offered.
+
+## Event client checks
+
+Run `bash scripts/mock-contracts.sh --events` for the in-memory Events provider, queue,
+lease and client lifecycle checks. Run
+`mvn -B -pl onvif-client -am -Dtest=EventClientV1Test,EventClientLifecycleTest test`
+for the client boundary and [frozen SOAP exchanges](contracts/device-event/v1/README.md).
+The original server fixture advertises one motion-detection topic. Its optional Sequence
+and EventId do not establish stable scope across subscription changes. The independent
+SOAP inputs cover both motion topics and explicit extension scopes. Code consuming
+the new API must inspect the per-notification rejections and verify the current
+subscription's exact advertised topic. The SDK does not grant a lease or select a
+deduplication policy.
+
+A body larger than 256 KiB raises `OnvifClient.ResponseTooLargeException`, a subtype
+of the existing `IOException` with the original message. An over-limit batch raises
+`EventClient.InputException` with code `OVERSIZE`. Per-message failures use
+`LosslessPullResult.rejections()` so callers can account for failures at their original
+zero-based indexes without processing partial input. The V1 parser accepts plain
+topic paths, ONVIF ConcreteSet or WS-Topics Concrete. Unsupported dialects and extra
+Message or SimpleItem attributes are rejected when they cannot be represented.

@@ -4,18 +4,20 @@ import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.List;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
 import org.w3c.dom.Element;
 
 /** ONVIF PullPoint lifecycle; no background polling or automatic retry is added to a caller's request. */
 public final class EventClient {
     public static final String SERVICE = "http://www.onvif.org/ver10/events/wsdl";
-    private static final String WSNT = "http://docs.oasis-open.org/wsn/b-2";
+    static final String WSNT = "http://docs.oasis-open.org/wsn/b-2";
     private static final String WSA = "http://www.w3.org/2005/08/addressing";
-    private static final String TYPES = "http://www.onvif.org/ver10/schema";
+    static final String TYPES = "http://www.onvif.org/ver10/schema";
     private final OnvifClient transport;
     private final URI endpoint;
 
@@ -26,6 +28,124 @@ public final class EventClient {
     public record DetailedNotification(String topic, String utc, String propertyOperation,
                                        Map<String,String> source, Map<String,String> key, Map<String,String> data) {}
     public record DetailedPullResult(String currentTime, String terminationTime, List<DetailedNotification> notifications) {}
+
+    /** One raw XML attribute pair. Equal pairs remain separate list entries. */
+    public record SimpleItem(String name, String value) {
+        @Override public String toString() { return "SimpleItem[redacted]"; }
+    }
+
+    /** Empty prefix means unqualified. An unresolved namespace is null, never a guessed URI. */
+    public record TopicSegment(String prefix, String namespaceUri, String localName) {
+        @Override public String toString() { return "TopicSegment[redacted]"; }
+    }
+
+    public record Topic(String raw, List<TopicSegment> segments) {
+        public Topic { segments = List.copyOf(segments); }
+
+        public String localPath() {
+            return segments.stream().map(TopicSegment::localName).collect(Collectors.joining("/"));
+        }
+
+        /** Return a common URI only if all segments have that exact, resolved URI. */
+        public String namespaceUri() {
+            String uri = segments.isEmpty() ? null : segments.get(0).namespaceUri();
+            return uri != null && segments.stream().allMatch(s -> uri.equals(s.namespaceUri())) ? uri : null;
+        }
+
+        @Override public String toString() { return "Topic[segments=" + segments.size() + "]"; }
+    }
+
+    /** The application binds the result of this call to one device and one subscription generation. */
+    public record EventProperties(List<Topic> topics, Set<String> confirmedTns1Paths) {
+        public EventProperties {
+            topics = List.copyOf(topics);
+            confirmedTns1Paths = Set.copyOf(confirmedTns1Paths);
+        }
+        /** A list of topics alone supplies no evidence of an XML prefix binding. */
+        public EventProperties(List<Topic> topics) { this(topics, Set.of()); }
+
+        public boolean supports(String namespaceUri, String localPath) {
+            return namespaceUri != null && topics.stream().anyMatch(t ->
+                namespaceUri.equals(t.namespaceUri()) && t.localPath().equals(localPath));
+        }
+
+        public Topic resolve(Topic topic) {
+            String path = topic.localPath();
+            if (!confirmedTns1Paths.contains(path) || !supports(EventV1Xml.TOPICS, path)) return topic;
+            var resolved = new ArrayList<TopicSegment>();
+            String previous = null;
+            for (var part : topic.segments()) {
+                String uri = part.namespaceUri();
+                if (uri == null && "tns1".equals(part.prefix())) uri = EventV1Xml.TOPICS;
+                if (uri == null && part.prefix().isEmpty()) uri = previous;
+                resolved.add(new TopicSegment(part.prefix(), uri, part.localName()));
+                previous = uri;
+            }
+            return new Topic(topic.raw(), resolved);
+        }
+
+        @Override public String toString() { return "EventProperties[topics=" + topics.size() + "]"; }
+    }
+
+    /** Raw properties and optional device extensions. Their presence does not establish trust. */
+    public record LosslessNotification(Topic topic, String utc, String propertyOperation,
+                                       List<SimpleItem> source, List<SimpleItem> key, List<SimpleItem> data) {
+        private static final Set<String> METADATA = Set.of("NotificationId", "NotificationScope",
+            "EventId", "CorrelationScope", "Sequence", "SequenceScope");
+
+        public LosslessNotification {
+            source = List.copyOf(source);
+            key = List.copyOf(key);
+            data = List.copyOf(data);
+        }
+
+        public String sourceNotificationId() { return unique("NotificationId"); }
+        public String sourceNotificationScope() { return unique("NotificationScope"); }
+        public String sourceEventId() { return unique("EventId"); }
+        public String correlationScope() { return unique("CorrelationScope"); }
+        public String sourceSequence() { return unique("Sequence"); }
+        public String sequenceScope() { return unique("SequenceScope"); }
+
+        /** Duplicate extension items are retained, but must never be used as unambiguous identifiers. */
+        public boolean hasAmbiguousMetadata() {
+            return METADATA.stream().anyMatch(name ->
+                data.stream().filter(item -> name.equals(item.name())).limit(2).count() > 1);
+        }
+
+        private String unique(String name) {
+            SimpleItem found = null;
+            for (var item : data) {
+                if (!name.equals(item.name())) continue;
+                if (found != null) return null;
+                found = item;
+            }
+            return found == null ? null : found.value();
+        }
+
+        @Override public String toString() { return "LosslessNotification[redacted]"; }
+    }
+
+    /** Zero-based wire index and a safe reason. Rejected notices are never partially returned. */
+    public record Rejection(int index, String code) {}
+
+    public record LosslessPullResult(String currentTime, String terminationTime,
+                                     List<LosslessNotification> notifications, List<Rejection> rejections) {
+        public LosslessPullResult {
+            notifications = List.copyOf(notifications);
+            rejections = List.copyOf(rejections);
+        }
+
+        @Override public String toString() {
+            return "LosslessPullResult[notifications=" + notifications.size() + ", rejections=" + rejections + "]";
+        }
+    }
+
+    /** A whole response failed validation, e.g. more notifications than the requested limit. */
+    public static final class InputException extends IllegalArgumentException {
+        private static final long serialVersionUID = 1L;
+        InputException(String code) { super(code); }
+        public String code() { return getMessage(); }
+    }
 
     public EventClient(OnvifClient transport, URI endpoint) {
         this.transport = Objects.requireNonNull(transport);
@@ -76,10 +196,35 @@ public final class EventClient {
 
     public DetailedPullResult pullDetailed(Subscription subscription, Duration wait, int limit, OnvifClient.Credentials auth)
             throws IOException, InterruptedException {
+        return decodePullMessages(requestPull(subscription, wait, limit, auth), limit);
+    }
+
+    private Element requestPull(Subscription subscription, Duration wait, int limit, OnvifClient.Credentials auth)
+            throws IOException, InterruptedException {
         if (limit < 1 || limit > 100) throw new IllegalArgumentException("Message limit must be between 1 and 100");
-        var response = invoke(target(subscription),SERVICE,"PullMessages",
-            field("Timeout",validDuration(wait,20))+field("MessageLimit",Integer.toString(limit)),auth);
-        return decodePullMessages(response,limit);
+        return invoke(target(subscription), SERVICE, "PullMessages",
+            field("Timeout", validDuration(wait, 20)) + field("MessageLimit", Integer.toString(limit)), auth);
+    }
+
+    /** Fetch the advertised topic tree at the Events endpoint without creating a subscription. */
+    public EventProperties getEventProperties(OnvifClient.Credentials auth) throws IOException, InterruptedException {
+        return decodeEventProperties(invoke(endpoint, SERVICE, "GetEventProperties", "", auth));
+    }
+
+    /** Decode the namespace-aware GetEventPropertiesResponse element in its original XML context. */
+    public static EventProperties decodeEventProperties(Element response) {
+        return EventV1Xml.properties(response);
+    }
+
+    /** Fetch one bounded batch. Callers must inspect rejections as well as notifications. */
+    public LosslessPullResult pullLosslessV1(Subscription subscription, Duration wait, int limit,
+                                              OnvifClient.Credentials auth) throws IOException, InterruptedException {
+        return decodePullMessagesV1(requestPull(subscription, wait, limit, auth), limit);
+    }
+
+    /** Decode the namespace-aware PullMessagesResponse element without losing duplicate SimpleItems. */
+    public static LosslessPullResult decodePullMessagesV1(Element response, int limit) {
+        return EventV1Xml.pull(response, limit);
     }
 
     /** Decode a DOM response from an existing SOAP transport without making a network call. */
@@ -129,7 +274,7 @@ public final class EventClient {
     private Element invoke(URI address, String namespace, String operation, String body, OnvifClient.Credentials auth)
             throws IOException, InterruptedException {
         String action = switch (operation) {
-            case "CreatePullPointSubscription" -> SERVICE + "/EventPortType/CreatePullPointSubscriptionRequest";
+            case "CreatePullPointSubscription", "GetEventProperties" -> SERVICE + "/EventPortType/" + operation + "Request";
             case "PullMessages" -> SERVICE + "/PullPointSubscription/PullMessagesRequest";
             case "SetSynchronizationPoint" -> SERVICE + "/PullPointSubscription/SetSynchronizationPointRequest";
             default -> "http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/" + operation + "Request";
