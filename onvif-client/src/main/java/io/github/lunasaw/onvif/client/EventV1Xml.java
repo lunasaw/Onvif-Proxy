@@ -13,6 +13,8 @@ import io.github.lunasaw.onvif.client.EventClient.SimpleItem;
 import io.github.lunasaw.onvif.client.EventClient.Topic;
 import io.github.lunasaw.onvif.client.EventClient.TopicSegment;
 
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -40,17 +42,21 @@ final class EventV1Xml {
     private static final int MAX_IDENTITY_ITEMS = 64;
     private static final int MAX_DATA_ITEMS = 128;
     private static final Pattern NCNAME = Pattern.compile("[\\p{L}_][\\p{L}\\p{M}\\p{N}_.-]*");
-    private static final Pattern KEY_SEPARATORS = Pattern.compile("[_\\s-]");
+    private static final Pattern KEY_SEPARATORS = Pattern.compile("[._\\s-]");
     private static final Pattern CREDENTIAL_VALUE = Pattern.compile(
-        "(?i)://|[^\\s/@:]+:[^\\s/@]*@|(?:bearer|basic)\\s+\\S|(?:password|passwd|token|secret|api[_-]?key|username)\\s*=");
+        "(?i)[^\\s/@:]+:[^\\s/@]*@|(?:bearer|basic)\\s+\\S|(?:password|passwd|token|secret|api[_-]?key|username)\\s*=");
+    private static final Pattern ASSIGNMENT = Pattern.compile("([A-Za-z0-9._-]+)\\s*[:=]");
     private static final Set<String> CREDENTIAL_KEYS = Set.of("password", "passwd", "pwd", "secret", "token",
         "accesstoken", "refreshtoken", "authtoken", "authorization", "cookie", "credential", "credentials",
-        "apikey", "accesskey", "secretkey", "privatekey", "username", "user", "bearer", "basic");
+        "apikey", "accesskey", "secretkey", "privatekey", "username", "user", "bearer", "basic",
+        "clientsecret", "xapikey", "xauthtoken", "xaccesstoken", "proxyauthorization", "setcookie",
+        "apisecret", "xapitoken", "xauthkey", "sessiontoken", "idtoken", "secretaccesskey", "accesskeysecret",
+        "apitoken", "appsecret", "bearertoken");
 
     private EventV1Xml() {}
 
     static LosslessPullResult pull(Element response, int limit) {
-        requireResponse(response, "PullMessagesResponse");
+        requireResponse(response, SERVICE, "PullMessagesResponse");
         if (limit < 1 || limit > 100) throw new InputException(UNAVAILABLE);
         var notices = new ArrayList<LosslessNotification>();
         var rejected = new ArrayList<Rejection>();
@@ -74,6 +80,7 @@ final class EventV1Xml {
     }
 
     private static LosslessNotification notification(Element notice) {
+        onlyAttributes(notice, Set.of());
         Element topic = null;
         Element wrapper = null;
         for (var child : children(notice)) {
@@ -83,6 +90,7 @@ final class EventV1Xml {
                 throw new InputException(UNAVAILABLE);
         }
         if (topic == null || wrapper == null) throw new InputException(UNAVAILABLE);
+        onlyAttributes(wrapper, Set.of());
         var contents = children(wrapper);
         if (contents.size() != 1 || !tag(contents.get(0), TYPES, "Message")) throw new InputException(UNAVAILABLE);
         Element message = contents.get(0);
@@ -99,6 +107,7 @@ final class EventV1Xml {
     }
 
     private static List<SimpleItem> items(Element section, int max) {
+        onlyAttributes(section, Set.of());
         var values = new ArrayList<SimpleItem>();
         for (var item : children(section)) {
             if (values.size() == max) throw new InputException(OVERSIZE);
@@ -107,8 +116,7 @@ final class EventV1Xml {
             String name = attribute(item, "Name");
             String value = attribute(item, "Value");
             if (name == null || name.isBlank() || value == null) throw new InputException(UNAVAILABLE);
-            String key = KEY_SEPARATORS.matcher(name.toLowerCase(Locale.ROOT)).replaceAll("");
-            if (CREDENTIAL_KEYS.contains(key)) throw new InputException("SOURCE_DRIFT");
+            if (credentialKey(name)) throw new InputException("SOURCE_DRIFT");
             values.add(new SimpleItem(name, value));
         }
         return values;
@@ -118,11 +126,23 @@ final class EventV1Xml {
         if (!parent.hasAttribute(name)) return null;
         String value = parent.getAttribute(name);
         if (length(value) > MAX_ITEM_LENGTH) throw new InputException(OVERSIZE);
-        if (CREDENTIAL_VALUE.matcher(value).find()) throw new InputException("SOURCE_DRIFT");
+        if (value.contains("://") || containsCredential(value)) throw new InputException("SOURCE_DRIFT");
         return value;
     }
 
+    private static boolean credentialKey(String name) {
+        return CREDENTIAL_KEYS.contains(KEY_SEPARATORS.matcher(name.toLowerCase(Locale.ROOT)).replaceAll(""));
+    }
+
+    private static boolean containsCredential(String value) {
+        if (CREDENTIAL_VALUE.matcher(value).find()) return true;
+        var assignments = ASSIGNMENT.matcher(value);
+        while (assignments.find()) if (credentialKey(assignments.group(1))) return true;
+        return false;
+    }
+
     private static Topic topic(Element element) {
+        onlyAttributes(element, Set.of("Dialect"));
         if (element.hasAttribute("Dialect") && !DIALECTS.contains(element.getAttribute("Dialect")))
             throw new InputException(UNAVAILABLE);
         String raw = text(element);
@@ -152,19 +172,22 @@ final class EventV1Xml {
             String uri = segment.namespaceUri();
             if (uri == null) continue;
             if (length(uri) + 1 + pathLength > MAX_TOPIC_LENGTH) throw new InputException(OVERSIZE);
-            if (uri.contains("://") && uri.indexOf('@') >= 0) throw new InputException("SOURCE_DRIFT");
+            // Inspect escapes on a separate copy. The namespace identity remains the wire value.
+            String decoded;
+            try {
+                decoded = URLDecoder.decode(uri, StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException malformed) {
+                throw new InputException(UNAVAILABLE);
+            }
+            if ((decoded.contains("://") && decoded.indexOf('@') >= 0) || containsCredential(decoded))
+                throw new InputException("SOURCE_DRIFT");
         }
         return topic;
     }
 
     static EventProperties properties(Element response) {
-        requireResponse(response, "GetEventPropertiesResponse");
-        Element set = null;
-        for (var child : children(response)) {
-            if (!tag(child, WSTOP, "TopicSet")) continue;
-            if (set != null) throw new InputException(UNAVAILABLE);
-            set = child;
-        }
+        requireResponse(response, SERVICE, "GetEventPropertiesResponse");
+        Element set = child(response, WSTOP, "TopicSet");
         if (set == null) throw new InputException(UNAVAILABLE);
         var tree = new TopicTree();
         for (var root : children(set)) tree.visit(root, "", List.of(), true);
@@ -188,6 +211,12 @@ final class EventV1Xml {
             String raw = parent.isEmpty() ? node.getTagName() : parent + "/" + node.getTagName();
             if (length(raw) > MAX_TOPIC_LENGTH) throw new InputException(OVERSIZE);
             boolean bound = consistent && TOPICS.equals(node.lookupNamespaceURI("tns1"));
+            var attributes = node.getAttributes();
+            for (int i = 0; i < attributes.getLength(); i++) {
+                var attribute = attributes.item(i);
+                if ("topic".equals(attribute.getLocalName()) && !XMLNS.equals(attribute.getNamespaceURI())
+                        && !WSTOP.equals(attribute.getNamespaceURI())) throw new InputException(UNAVAILABLE);
+            }
             String flag = node.getAttributeNS(WSTOP, "topic");
             if ("true".equals(flag) || "1".equals(flag)) {
                 var topic = boundedTopic(raw, path);
@@ -200,8 +229,8 @@ final class EventV1Xml {
     }
 
     /** A standalone DOM element is allowed. In an envelope the selected result must be the only operation. */
-    private static void requireResponse(Element response, String name) {
-        if (!tag(response, SERVICE, name)) throw new InputException(UNAVAILABLE);
+    static void requireResponse(Element response, String namespace, String name) {
+        if (!tag(response, namespace, name)) throw new InputException(UNAVAILABLE);
         if (!(response.getParentNode() instanceof Element body)) return;
         if (!tag(body, SOAP, "Body") || children(body).size() != 1
                 || !(body.getParentNode() instanceof Element root) || !tag(root, SOAP, "Envelope")
@@ -212,11 +241,28 @@ final class EventV1Xml {
             throw new InputException(UNAVAILABLE);
     }
 
+    /** A foreign namesake cannot stand in for a field or compete with the real one. */
+    static Element child(Element parent, String namespace, String localName) {
+        Element found = null;
+        for (var candidate : children(parent)) {
+            if (!localName.equals(candidate.getLocalName())) continue;
+            if (found != null || !namespace.equals(candidate.getNamespaceURI())) throw new InputException(UNAVAILABLE);
+            found = candidate;
+        }
+        return found;
+    }
+
+    static String childText(Element parent, String namespace, String localName) {
+        var value = child(parent, namespace, localName);
+        return value == null ? "" : text(value).strip();
+    }
+
     private static void onlyAttributes(Element element, Set<String> allowed) {
         var attributes = element.getAttributes();
         for (int i = 0; i < attributes.getLength(); i++) {
             Node attribute = attributes.item(i);
-            if (!XMLNS.equals(attribute.getNamespaceURI()) && !allowed.contains(attribute.getNodeName()))
+            if (!XMLNS.equals(attribute.getNamespaceURI())
+                    && (attribute.getNamespaceURI() != null || !allowed.contains(attribute.getNodeName())))
                 throw new InputException(UNAVAILABLE);
         }
     }

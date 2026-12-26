@@ -34,5 +34,21 @@ of the existing `IOException` with the original message. An over-limit batch rai
 `EventClient.InputException` with code `OVERSIZE`. Per-message failures use
 `LosslessPullResult.rejections()` so callers can account for failures at their original
 zero-based indexes without processing partial input. The V1 parser accepts plain
-topic paths, ONVIF ConcreteSet or WS-Topics Concrete. Unsupported dialects and extra
-Message or SimpleItem attributes are rejected when they cannot be represented.
+topic paths, ONVIF ConcreteSet or WS-Topics Concrete. Only an unqualified Dialect
+attribute selects the topic language. Unknown attributes on the notification,
+topic, message wrappers, Source, Key, Data or SimpleItem cannot be represented
+and produce LOSSLESS_INPUT_UNAVAILABLE. XML namespace declarations remain valid.
+
+Credential keys in any item section and credential-bearing topic namespaces
+produce SOURCE_DRIFT. Checks cover the resolved URI of every segment and the
+advertised capability tree. Inspecting URI escapes and normalized key names
+does not change returned wire values. VideoSourceConfigurationToken and
+VideoSourceToken remain valid identifiers.
+
+Create, renew, synchronize and unsubscribe require a single direct SOAP body
+response. Only a unique direct tev:SubscriptionReference/wsa:Address can supply
+the endpoint. Subscription and renewal times come from direct wsnt:CurrentTime
+and wsnt:TerminationTime elements. Missing times remain empty. Duplicate fields,
+foreign namesakes and complex field values cause a sanitized OnvifException.
+Prefixes may vary with the same namespace. A nested address in WS-Addressing
+metadata cannot override the endpoint.

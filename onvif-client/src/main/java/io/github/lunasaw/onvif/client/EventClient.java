@@ -176,15 +176,19 @@ public final class EventClient {
         }
         String selection = filter.isEmpty() ? "" : "<m:Filter xmlns:wsnt=\"" + WSNT + "\" xmlns:tt=\"" + TYPES
             + "\">" + filter + "</m:Filter>";
-        var response = invoke(endpoint,SERVICE,"CreatePullPointSubscription",
+        var response = lifecycle(endpoint,SERVICE,"CreatePullPointSubscription",
             selection + field("InitialTerminationTime",validDuration(duration,3600)),auth);
-        Element ref = Xml.first(response,SERVICE,"SubscriptionReference");
-        if (Xml.first(ref,WSA,"ReferenceParameters") != null) {
-            throw new OnvifClient.OnvifException(200,"This release does not support WS-Addressing reference parameters");
+        try {
+            Element ref = EventV1Xml.child(response, SERVICE, "SubscriptionReference");
+            if (ref == null) throw new OnvifClient.OnvifException(200, "Missing ONVIF subscription reference");
+            if (Xml.first(ref, WSA, "ReferenceParameters") != null) {
+                throw new OnvifClient.OnvifException(200,"This release does not support WS-Addressing reference parameters");
+            }
+            String address = EventV1Xml.childText(ref, WSA, "Address");
+            return subscription(OnvifClient.vettedMediaEndpoint(endpoint, address), response);
+        } catch (IllegalArgumentException invalid) {
+            throw new OnvifClient.OnvifException(200, "Invalid ONVIF subscription reference");
         }
-        String address = Xml.text(ref,"Address");
-        URI uri = OnvifClient.vettedMediaEndpoint(endpoint,address);
-        return new Subscription(uri,Xml.text(response,"CurrentTime"),Xml.text(response,"TerminationTime"));
     }
 
     public PullResult pull(Subscription subscription, Duration wait, int limit, OnvifClient.Credentials auth)
@@ -253,18 +257,38 @@ public final class EventClient {
 
     public void setSynchronizationPoint(Subscription subscription, OnvifClient.Credentials auth)
             throws IOException, InterruptedException {
-        invoke(target(subscription),SERVICE,"SetSynchronizationPoint","",auth);
+        lifecycle(target(subscription),SERVICE,"SetSynchronizationPoint","",auth);
     }
 
     public Subscription renew(Subscription subscription, Duration duration, OnvifClient.Credentials auth)
             throws IOException, InterruptedException {
         URI address = target(subscription);
-        var result = invoke(address,WSNT,"Renew",field("TerminationTime",validDuration(duration,3600)),auth);
-        return new Subscription(address,Xml.text(result,"CurrentTime"),Xml.text(result,"TerminationTime"));
+        var result = lifecycle(address,WSNT,"Renew",field("TerminationTime",validDuration(duration,3600)),auth);
+        return subscription(address, result);
     }
 
     public void unsubscribe(Subscription subscription, OnvifClient.Credentials auth) throws IOException, InterruptedException {
-        invoke(target(subscription),WSNT,"Unsubscribe","",auth);
+        lifecycle(target(subscription),WSNT,"Unsubscribe","",auth);
+    }
+
+    private static Subscription subscription(URI address, Element response) throws OnvifClient.OnvifException {
+        try {
+            return new Subscription(address, EventV1Xml.childText(response, WSNT, "CurrentTime"),
+                EventV1Xml.childText(response, WSNT, "TerminationTime"));
+        } catch (InputException invalid) {
+            throw new OnvifClient.OnvifException(200, "Invalid ONVIF subscription times");
+        }
+    }
+
+    private Element lifecycle(URI address, String namespace, String operation, String body, OnvifClient.Credentials auth)
+            throws IOException, InterruptedException {
+        var response = invoke(address, namespace, operation, body, auth);
+        try {
+            EventV1Xml.requireResponse(response, namespace, operation + "Response");
+            return response;
+        } catch (InputException invalid) {
+            throw new OnvifClient.OnvifException(200, "Invalid ONVIF response for " + operation);
+        }
     }
 
     private URI target(Subscription subscription) throws IOException {

@@ -212,6 +212,93 @@ class EventClientLifecycleTest {
         peer.verify("pull", "subscribe", "subscribe", "subscribe");
     }
 
+    @Test void requiresOneDirectUnambiguousWsAddressingEndpoint() throws Exception {
+        var peer = new Peer();
+        var client = peer.client(Duration.ofSeconds(2));
+        String xml = new String(bytes("subscribe"), StandardCharsets.UTF_8);
+        String address = "<wsa:Address>" + SUB_URI + "</wsa:Address>";
+        String foreign = "<tev:Address>https://camera.invalid/irrelevant</tev:Address>";
+        String ref = "<tev:SubscriptionReference>" + address + "</tev:SubscriptionReference>";
+        for (String invalid : List.of(
+                xml.replace(address, foreign), xml.replace(address, foreign + address),
+                xml.replace(address, address + foreign), xml.replace(address, address + address),
+                xml.replace(address, "<tev:Extension>" + address + "</tev:Extension>"),
+                xml.replace(address, "<wsa:Address><tev:Other>" + SUB_URI + "</tev:Other></wsa:Address>"),
+                xml.replace(ref, ref + ref), xml.replace(ref, "<tev:Extension>" + ref + "</tev:Extension>"),
+                xml.replace(ref, ""), xml.replace(address, "<wsa:Address/>"),
+                xml.replace("</s:Body>", "<tev:CreatePullPointSubscriptionResponse/></s:Body>"))) {
+            assertNotEquals(xml, invalid);
+            peer.reply(200, invalid.getBytes(StandardCharsets.UTF_8));
+            var failure = assertThrows(OnvifException.class, () -> client.subscribe(TTL, null));
+            assertFalse(failure.getMessage().contains("camera.invalid"));
+        }
+        assertEquals(11, peer.requests.size());
+        assertTrue(peer.pending.isEmpty());
+    }
+
+    @Test void routesUsingAddressNamespaceAndNotALiteralPrefixOrDescendant() throws Exception {
+        var peer = new Peer();
+        var client = peer.client(Duration.ofSeconds(2));
+        String xml = new String(bytes("subscribe"), StandardCharsets.UTF_8)
+            .replace("<wsa:Address>", "<wsa:Metadata><wsa:Address>https://camera.invalid/other</wsa:Address>"
+                + "</wsa:Metadata><wsa:Address>")
+            .replace("wsa:", "route:").replace("xmlns:wsa=", "xmlns:route=");
+        peer.reply(200, xml.getBytes(StandardCharsets.UTF_8));
+        peer.reply("unsubscribe");
+        var subscribed = client.subscribe(TTL, null);
+        assertEquals(SUB_URI, subscribed.endpoint());
+        client.unsubscribe(subscribed, null);
+        peer.verify("subscribe", "unsubscribe");
+    }
+
+    @Test void rejectsAmbiguousOrMisdirectedLeaseTimesAndKeepsAbsentFieldsEmpty() throws Exception {
+        var peer = new Peer();
+        var client = peer.client(Duration.ofSeconds(2));
+        for (String op : List.of("subscribe", "renew")) {
+            String xml = new String(bytes(op), StandardCharsets.UTF_8);
+            for (String field : List.of("CurrentTime", "TerminationTime")) {
+                String name = "wsnt:" + field;
+                for (String invalid : List.of(xml.replace(name, "tev:" + field),
+                        xml.replace("<" + name + ">", "<" + name + ">other</" + name + "><" + name + ">"),
+                        xml.replace("<" + name + ">", "<" + name + "><tev:Other/>"))) {
+                    assertNotEquals(xml, invalid);
+                    peer.reply(200, invalid.getBytes(StandardCharsets.UTF_8));
+                    if ("subscribe".equals(op)) assertThrows(OnvifException.class, () -> client.subscribe(TTL, null));
+                    else assertThrows(OnvifException.class, () -> client.renew(SUB, TTL, null));
+                }
+            }
+            var missing = xml.replaceAll("<wsnt:(Current|Termination)Time>[^<]+</wsnt:(Current|Termination)Time>", "");
+            peer.reply(200, missing.getBytes(StandardCharsets.UTF_8));
+            assertEquals(SUB, "subscribe".equals(op) ? client.subscribe(TTL, null) : client.renew(SUB, TTL, null));
+        }
+        assertEquals(14, peer.requests.size());
+        assertTrue(peer.pending.isEmpty());
+    }
+
+    @Test void lifecycleActionsRejectWrappedOrDuplicateAcknowledgements() throws Exception {
+        var peer = new Peer();
+        var client = peer.client(Duration.ofSeconds(2));
+        for (String op : List.of("subscribe", "renew", "sync", "unsubscribe")) {
+            String xml = new String(bytes(op), StandardCharsets.UTF_8);
+            for (String invalid : List.of(
+                    xml.replace("<s:Body>", "<s:Body><tev:Other>").replace("</s:Body>", "</tev:Other></s:Body>"),
+                    xml.replace("</s:Body>", "</s:Body><s:Body/>"))) {
+                peer.reply(200, invalid.getBytes(StandardCharsets.UTF_8));
+                assertThrows(OnvifException.class, () -> {
+                    switch (op) {
+                        case "subscribe" -> client.subscribe(TTL, null);
+                        case "renew" -> client.renew(SUB, TTL, null);
+                        case "sync" -> client.setSynchronizationPoint(SUB, null);
+                        case "unsubscribe" -> client.unsubscribe(SUB, null);
+                        default -> fail(op);
+                    }
+                });
+            }
+        }
+        assertEquals(8, peer.requests.size());
+        assertTrue(peer.pending.isEmpty());
+    }
+
     @Test void legacyPullAndDetailedPullKeepMapProjectionAndAddressing() throws Exception {
         var peer = new Peer();
         var client = peer.client(Duration.ofSeconds(8));

@@ -291,6 +291,113 @@ class EventClientV1Test {
         rejected(namespace, "SOURCE_DRIFT");
     }
 
+    @Test void rejectsCredentialAliasesInEachItemSectionButPreservesOnvifTokens() throws Exception {
+        for (String section : List.of("Source", "Key", "Data")) {
+            for (String key : List.of("client_secret", "X-Api-Key", "X.Api.Key", " X-AUTH-Token ",
+                    "Proxy-Authorization", "Set-Cookie", "api_key", "RefreshToken", "X-Access-Token")) {
+                var pull = response("pull");
+                append(first(pull, TYPES, section), key, "synthetic");
+                rejected(pull, "SOURCE_DRIFT");
+            }
+        }
+        var safe = notices("pull");
+        assertEquals("VideoSourceConfigurationToken", safe.get(0).source().get(0).name());
+        assertEquals("VideoSourceToken", safe.get(1).source().get(0).name());
+    }
+
+    @Test void rejectsCommonApiSecretAndSessionTokenNamesAcrossTopicsAndItems() throws Exception {
+        for (String key : List.of("api_secret", "X-Api-Token", "X-Auth-Key", "SessionToken", "id_token",
+                "SecretAccessKey", "AccessKeySecret", "api.token", "AppSecret", "Bearer-Token")) {
+            var item = response("pull");
+            append(first(item, TYPES, "Data"), key, "synthetic");
+            rejected(item, "SOURCE_DRIFT");
+            var pull = response("pull");
+            first(pull, WSNT, "Topic").setAttributeNS("http://www.w3.org/2000/xmlns/", "xmlns:t",
+                "https://camera.invalid/topics?" + key + "=synthetic");
+            rejected(pull, "SOURCE_DRIFT");
+        }
+    }
+
+    @Test void checksCredentialAssignmentsInValuesWithoutRewritingOrdinaryText() throws Exception {
+        for (String value : List.of("X-API-Key=synthetic", "client.secret = synthetic",
+                "pwd=synthetic", "Cookie: synthetic", "session?X-Auth-Token=synthetic")) {
+            var pull = response("pull");
+            first(pull, TYPES, "SimpleItem").setAttribute("Value", value);
+            rejected(pull, "SOURCE_DRIFT");
+        }
+        var pull = response("pull");
+        first(pull, TYPES, "SimpleItem").setAttribute("Value", " Zone=90% ");
+        var safe = EventClient.decodePullMessagesV1(pull, 10).notifications().get(0);
+        assertEquals(" Zone=90% ", safe.source().get(0).value());
+    }
+
+    @Test void rejectsCredentialBearingNamespaceOnAnySegmentOnlyForThatNotification() throws Exception {
+        for (String uri : List.of("https://camera.invalid/topics?access_token=synthetic",
+                "urn:example:topic#Client_Secret=synthetic", "https://camera.invalid/x?x=ok&X-Api-Key=synthetic",
+                "https://camera.invalid/topics?%61ccess%5ftoken=synthetic",
+                "https://camera.invalid/topics?foo=ok%26password%3Dsynthetic")) {
+            var pull = response("pull");
+            var topic = first(pull, WSNT, "Topic");
+            topic.setTextContent("t:RuleEngine/other:CellMotionDetector/Motion");
+            topic.setAttributeNS("http://www.w3.org/2000/xmlns/", "xmlns:other", uri);
+            rejected(pull, "SOURCE_DRIFT");
+        }
+        var pull = response("pull");
+        String unknown = "https://camera.invalid/topics?revision=%32";
+        first(pull, WSNT, "Topic").setAttributeNS("http://www.w3.org/2000/xmlns/", "xmlns:t", unknown);
+        var safe = EventClient.decodePullMessagesV1(pull, 10).notifications().get(0);
+        assertEquals(unknown, safe.topic().namespaceUri());
+    }
+
+    @Test void rejectsCredentialBearingCapabilitiesWithoutExposingTheUri() throws Exception {
+        var capability = response("properties");
+        var node = first(capability, TOPICS, "RuleEngine");
+        capability.getOwnerDocument().renameNode(node, "https://camera.invalid/x?client_secret=synthetic", "cam:RuleEngine");
+        var failure = assertThrows(InputException.class, () -> EventClient.decodeEventProperties(capability));
+        assertEquals("SOURCE_DRIFT", failure.code());
+        assertFalse(failure.toString().contains("synthetic"));
+    }
+
+    @Test void rejectsUnrepresentableSectionAndWrapperAttributes() throws Exception {
+        for (String section : List.of("Data", "Source", "Key")) {
+            var pull = response("pull");
+            var part = first(pull, TYPES, section);
+            part.setAttribute("Sequence", "003");
+            rejected(pull, "LOSSLESS_INPUT_UNAVAILABLE");
+            part.removeAttribute("Sequence");
+            part.setAttributeNS("urn:example:other", "x:EventId", "event-2");
+            rejected(pull, "LOSSLESS_INPUT_UNAVAILABLE");
+        }
+        for (String name : List.of("NotificationMessage", "Message")) {
+            var pull = response("pull");
+            first(pull, WSNT, name).setAttribute("NotificationId", "notice-2");
+            rejected(pull, "LOSSLESS_INPUT_UNAVAILABLE");
+        }
+    }
+
+    @Test void rejectsMisqualifiedAndDuplicateDialectButAllowsNamespaceDeclarations() throws Exception {
+        var pull = response("pull");
+        var topic = first(pull, WSNT, "Topic");
+        String dialect = topic.getAttribute("Dialect");
+        topic.removeAttribute("Dialect");
+        topic.setAttributeNS(SERVICE, "tev:Dialect", dialect);
+        rejected(pull, "LOSSLESS_INPUT_UNAVAILABLE");
+        topic.setAttribute("Dialect", dialect);
+        rejected(pull, "LOSSLESS_INPUT_UNAVAILABLE");
+        topic.removeAttributeNS(SERVICE, "Dialect");
+        first(pull, TYPES, "Data").setAttributeNS("http://www.w3.org/2000/xmlns/", "xmlns:z", "urn:example:z");
+        assertEquals(2, EventClient.decodePullMessagesV1(pull, 10).notifications().size());
+    }
+
+    @Test void refusesCompetingTopicSetsAndMisqualifiedCapabilityMarkers() throws Exception {
+        var capability = response("properties");
+        capability.appendChild(capability.getOwnerDocument().createElementNS(SERVICE, "tev:TopicSet"));
+        assertThrows(InputException.class, () -> EventClient.decodeEventProperties(capability));
+        var shadowed = response("properties");
+        first(shadowed, TOPICS, "MotionAlarm").setAttributeNS(SERVICE, "tev:topic", "false");
+        assertThrows(InputException.class, () -> EventClient.decodeEventProperties(shadowed));
+    }
+
     @Test void batchRejectionsUseOriginalWireIndexesAndImmutableLists() throws Exception {
         var pull = response("pull-boundaries");
         var rows = pull.getElementsByTagNameNS(WSNT, "NotificationMessage");
