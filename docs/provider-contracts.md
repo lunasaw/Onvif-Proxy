@@ -54,8 +54,10 @@ VideoSourceConfigurationToken and VideoSourceToken remain valid identifiers.
 
 Create, renew, synchronize and unsubscribe require a single direct SOAP body
 response. Only a unique direct tev:SubscriptionReference/wsa:Address can supply
-the endpoint. Subscription and renewal times come from direct wsnt:CurrentTime
-and wsnt:TerminationTime elements. Missing times remain empty. Duplicate fields,
-foreign namesakes and complex field values cause a sanitized OnvifException.
-Prefixes may vary with the same namespace. A nested address in WS-Addressing
-metadata cannot override the endpoint.
+the endpoint. Standard subscription and renewal times come from direct
+wsnt:CurrentTime and wsnt:TerminationTime elements. Missing fields remain empty.
+[Legacy create replies](contracts/event-client-compat/v1/README.md) can supply a
+complete pair of direct Events time elements. This exception does not apply to
+renewals. Mixed namespaces, duplicate fields, foreign namesakes and complex
+field values cause a sanitized OnvifException. Prefixes may vary with the same
+namespace. A nested address in WS-Addressing metadata cannot override the endpoint.
