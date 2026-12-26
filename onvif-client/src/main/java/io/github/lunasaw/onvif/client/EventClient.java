@@ -273,8 +273,12 @@ public final class EventClient {
 
     private static Subscription subscription(URI address, Element response) throws OnvifClient.OnvifException {
         try {
-            return new Subscription(address, EventV1Xml.childText(response, WSNT, "CurrentTime"),
-                EventV1Xml.childText(response, WSNT, "TerminationTime"));
+            String namespace = EventV1Xml.subscriptionClockNamespace(response);
+            String current = EventV1Xml.childText(response, namespace, "CurrentTime");
+            String expiry = EventV1Xml.childText(response, namespace, "TerminationTime");
+            if (SERVICE.equals(namespace) && (current.isEmpty() || expiry.isEmpty()))
+                throw new OnvifClient.OnvifException(200, "Incomplete ONVIF subscription times");
+            return new Subscription(address, current, expiry);
         } catch (InputException invalid) {
             throw new OnvifClient.OnvifException(200, "Invalid ONVIF subscription times");
         }

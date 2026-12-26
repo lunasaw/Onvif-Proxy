@@ -11,7 +11,10 @@ import java.net.URI;
 import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
@@ -293,6 +296,104 @@ class EventClientLifecycleTest {
                         default -> fail(op);
                     }
                 });
+            }
+        }
+        assertEquals(8, peer.requests.size());
+        assertTrue(peer.pending.isEmpty());
+    }
+
+    private static byte[] legacyReply(String name) throws IOException {
+        return Files.readAllBytes(Path.of("../docs/contracts/event-client-compat/v1", name + ".xml"));
+    }
+
+    @Test void preservesOperatorSubscriptionWithEventsTimesAndWsntExpiryOnlyRenewal() throws Exception {
+        var peer = new Peer();
+        var client = peer.client(Duration.ofSeconds(5));
+        for (String step : List.of("subscribe", "pull", "renew", "unsubscribe")) peer.reply(200, legacyReply(step));
+        var point = client.subscribe(Duration.ofMinutes(2), null);
+        var address = URI.create("https://camera.invalid/subscription/1");
+        assertEquals(new Subscription(address, "2026-12-05T05:00:00Z", "2026-12-05T05:02:00Z"), point);
+        var now = Instant.parse(point.currentTime());
+        assertEquals(Duration.ofSeconds(120), Duration.between(now, Instant.parse(point.terminationTime())));
+        var pull = client.pull(point, Duration.ofSeconds(2), 15, null);
+        assertEquals(point.currentTime(), pull.currentTime());
+        assertEquals(point.terminationTime(), pull.terminationTime());
+        assertEquals(1, pull.notifications().size());
+        var row = pull.notifications().get(0);
+        assertEquals("Motion", row.topic());
+        assertEquals("2026-12-05T05:00:01Z", row.utc());
+        assertEquals("true", row.data().get("IsMotion"));
+        var renewal = client.renew(point, Duration.ofMinutes(2), null);
+        assertEquals(new Subscription(address, "", "2026-12-05T05:03:00Z"), renewal);
+        assertEquals(Duration.ofSeconds(180), Duration.between(now, Instant.parse(renewal.terminationTime())));
+        client.unsubscribe(renewal, null);
+        assertTrue(peer.pending.isEmpty());
+        assertEquals(List.of(SERVICE_URI, address, address, address), peer.requests.stream()
+            .map(request -> URI.create(first(request, WSA, "To").getTextContent())).toList());
+        assertEquals(List.of("CreatePullPointSubscription", "PullMessages", "Renew", "Unsubscribe"),
+            peer.requests.stream().map(request -> first(first(request, SOAP, "Body"), "*", "*").getLocalName()).toList());
+    }
+
+    @Test void acceptsExactlyOneEventsClockPairRegardlessOfPrefixOrOrder() throws Exception {
+        var peer = new Peer();
+        var client = peer.client(Duration.ofSeconds(2));
+        String xml = new String(bytes("subscribe"), StandardCharsets.UTF_8);
+        String current = "<wsnt:CurrentTime>2026-12-26T00:00:00Z</wsnt:CurrentTime>";
+        String expiry = "<wsnt:TerminationTime>2026-12-26T00:01:00Z</wsnt:TerminationTime>";
+        String alternate = xml.replace(current, "").replace(expiry, expiry + current)
+            .replace("xmlns:wsnt=\"" + WSNT + "\"", "xmlns:wsnt=\"" + SERVICE + "\"");
+        peer.reply(200, alternate.getBytes(StandardCharsets.UTF_8));
+        assertEquals(new Subscription(SUB_URI, "2026-12-26T00:00:00Z", "2026-12-26T00:01:00Z"),
+            client.subscribe(TTL, null));
+        peer.reply(200, xml.replace(current, "").getBytes(StandardCharsets.UTF_8));
+        assertEquals(new Subscription(SUB_URI, "", "2026-12-26T00:01:00Z"), client.subscribe(TTL, null));
+        peer.reply(200, xml.replace(expiry, "").getBytes(StandardCharsets.UTF_8));
+        assertEquals(new Subscription(SUB_URI, "2026-12-26T00:00:00Z", ""), client.subscribe(TTL, null));
+        peer.verify("subscribe", "subscribe", "subscribe");
+    }
+
+    @Test void deniesIncompleteOrConflictingEventsTimesAndUnsafeLegacyReferences() throws Exception {
+        var peer = new Peer();
+        var client = peer.client(Duration.ofSeconds(2));
+        String xml = new String(legacyReply("subscribe"), StandardCharsets.UTF_8);
+        String current = "<n:CurrentTime>2026-12-05T05:00:00Z</n:CurrentTime>";
+        String expiry = "<n:TerminationTime>2026-12-05T05:02:00Z</n:TerminationTime>";
+        for (String invalid : List.of(xml.replace(current, ""), xml.replace(expiry, ""),
+                xml.replace(current, "<n:CurrentTime/>"), xml.replace(expiry, "<n:TerminationTime> </n:TerminationTime>"),
+                xml.replace(current, current + current), xml.replace(expiry, expiry + expiry),
+                xml.replace(expiry, expiry + expiry.replace("n:", "wsnt:")),
+                xml.replace(current + expiry, (current + expiry).replace("n:", "tt:")),
+                xml.replace(current + expiry, (current + expiry).replace("n:", "")),
+                xml.replace(current, "<n:CurrentTime><tt:Other/></n:CurrentTime>"),
+                xml.replace("wsa:Address", "n:Address"),
+                xml.replace("<wsa:Address>", "<tt:Address>https://camera.invalid/other</tt:Address><wsa:Address>"),
+                xml.replace("</wsa:Address>", "</wsa:Address><wsa:ReferenceParameters/>"))) {
+            assertNotEquals(xml, invalid);
+            peer.reply(200, invalid.getBytes(StandardCharsets.UTF_8));
+            var failure = assertThrows(OnvifException.class, () -> client.subscribe(TTL, null));
+            assertEquals(200, failure.status());
+            assertFalse(failure.toString().contains("camera.invalid"));
+        }
+        assertEquals(13, peer.requests.size());
+        assertTrue(peer.pending.isEmpty());
+    }
+
+    @Test void nestedCreateTimesCannotSupplyOrCompeteWithTheLease() throws Exception {
+        var peer = new Peer();
+        var client = peer.client(Duration.ofSeconds(2));
+        for (var source : List.of(bytes("subscribe"), legacyReply("subscribe"))) {
+            var xml = new String(source, StandardCharsets.UTF_8);
+            for (String name : List.of("CurrentTime", "TerminationTime")) {
+                String prefix = xml.contains("<wsnt:" + name) ? "wsnt" : "n";
+                String field = prefix + ":" + name;
+                String start = "<" + field + ">";
+                String end = "</" + field + ">";
+                String original = xml.substring(xml.indexOf(start), xml.indexOf(end) + end.length());
+                String nested = "<wsa:Metadata>" + original + "</wsa:Metadata>";
+                for (String invalid : List.of(xml.replace(original, nested), xml.replace(original, nested + original))) {
+                    peer.reply(200, invalid.getBytes(StandardCharsets.UTF_8));
+                    assertThrows(OnvifException.class, () -> client.subscribe(TTL, null));
+                }
             }
         }
         assertEquals(8, peer.requests.size());

@@ -24,7 +24,7 @@ import java.util.regex.Pattern;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 
-/** Bounded, direct-child decoder for the V1 SimpleItem contract. No descendant wildcard queries. */
+/** Bounded decoder for the V1 SimpleItem contract. Only direct children can supply field values. */
 final class EventV1Xml {
     static final String TOPICS = "http://www.onvif.org/ver10/topics";
     private static final String WSTOP = "http://docs.oasis-open.org/wsn/t-1";
@@ -275,6 +275,20 @@ final class EventV1Xml {
     static String childText(Element parent, String namespace, String localName) {
         var value = child(parent, namespace, localName);
         return value == null ? "" : text(value).strip();
+    }
+
+    /** Only Create has a legacy Events clock pair. Renew continues to use WS-Notification. */
+    static String subscriptionClockNamespace(Element response) {
+        if (!tag(response, SERVICE, "CreatePullPointSubscriptionResponse")) return WSNT;
+        boolean legacy = false;
+        for (var part : children(response)) {
+            // Reject nested lookalikes. Never use a descendant to select a namespace or a time.
+            if (part.getElementsByTagNameNS("*", "CurrentTime").getLength() != 0
+                    || part.getElementsByTagNameNS("*", "TerminationTime").getLength() != 0)
+                throw new InputException(UNAVAILABLE);
+            if (tag(part, SERVICE, "CurrentTime") || tag(part, SERVICE, "TerminationTime")) legacy = true;
+        }
+        return legacy ? SERVICE : WSNT;
     }
 
     private static void onlyAttributes(Element element, Set<String> allowed) {
