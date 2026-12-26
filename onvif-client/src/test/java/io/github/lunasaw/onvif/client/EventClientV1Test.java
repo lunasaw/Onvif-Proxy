@@ -398,6 +398,119 @@ class EventClientV1Test {
         assertThrows(InputException.class, () -> EventClient.decodeEventProperties(shadowed));
     }
 
+    @Test void readsXmlBooleanWhitespaceBeforeGrantingATopicAlias() throws Exception {
+        var alias = notices("pull-boundaries").get(0).topic();
+        for (String value : List.of(" true ", "\r1\n", "\t  true\n \r", "1", "true")) {
+            var properties = response("properties");
+            first(properties, TOPICS, "MotionAlarm").setAttributeNS(TOPIC_SET, "wstop:topic", value);
+            var capability = EventClient.decodeEventProperties(properties);
+            assertTrue(capability.supports(TOPICS, VIDEO));
+            assertEquals(TOPICS, capability.resolve(alias).namespaceUri());
+        }
+        for (String value : List.of(" false ", "\r0\n", "\t false\n \r", "0", "false")) {
+            var properties = response("properties");
+            first(properties, TOPICS, "MotionAlarm").setAttributeNS(TOPIC_SET, "wstop:topic", value);
+            var capability = EventClient.decodeEventProperties(properties);
+            assertFalse(capability.supports(TOPICS, VIDEO));
+            assertNull(capability.resolve(alias).namespaceUri());
+            assertTrue(capability.supports(TOPICS, RULE));
+        }
+    }
+
+    @Test void conflictingPathsMarkedWithXmlWhitespaceBlockTns1InEitherOrder() throws Exception {
+        var alias = notices("pull-boundaries").get(0).topic();
+        for (String flag : List.of(" 1 ", "\ttrue\r\n")) {
+            for (boolean otherFirst : List.of(false, true)) {
+                var properties = response("properties-shadow");
+                var foreign = first(properties, "urn:example:other", "VideoSource");
+                first(foreign, "*", "MotionAlarm").setAttributeNS(TOPIC_SET, "wstop:topic", flag);
+                if (otherFirst) foreign.getParentNode().insertBefore(foreign, first(properties, TOPICS, "VideoSource"));
+                var capability = EventClient.decodeEventProperties(properties);
+                assertTrue(capability.supports(TOPICS, VIDEO));
+                assertTrue(capability.supports("urn:example:other", VIDEO));
+                assertNull(capability.resolve(alias).namespaceUri());
+            }
+        }
+    }
+
+    @Test void explicitInvalidTopicMarkersCannotConcealConflictingBindings() throws Exception {
+        for (String value : List.of("", " ", "TRUE", "False", "1 0", "t\true", "\u2003true", "1\u00a0")) {
+            var properties = response("properties-shadow");
+            var foreign = first(properties, "urn:example:other", "VideoSource");
+            first(foreign, "*", "MotionAlarm").setAttributeNS(TOPIC_SET, "wstop:topic", value);
+            var failure = assertThrows(InputException.class, () -> EventClient.decodeEventProperties(properties));
+            assertEquals("LOSSLESS_INPUT_UNAVAILABLE", failure.code());
+        }
+        var properties = response("properties");
+        first(properties, TOPICS, "MotionAlarm").removeAttributeNS(TOPIC_SET, "topic");
+        var capability = EventClient.decodeEventProperties(properties);
+        assertFalse(capability.supports(TOPICS, VIDEO));
+        assertTrue(capability.supports(TOPICS, RULE));
+    }
+
+    @Test void onlyXmlWhitespaceCanSurroundTopicExpressionsAndSeparateChildren() throws Exception {
+        var pull = response("pull");
+        var topic = first(pull, WSNT, "Topic");
+        String raw = "\r \tt:" + RULE + "\n ";
+        topic.setTextContent(raw);
+        var parsed = EventClient.decodePullMessagesV1(pull, 10).notifications().get(0).topic();
+        assertEquals(raw, parsed.raw());
+        assertEquals(RULE, parsed.localPath());
+        topic.setTextContent("\u2003t:" + RULE);
+        rejected(pull, "LOSSLESS_INPUT_UNAVAILABLE");
+        topic.setTextContent(raw);
+        first(pull, TYPES, "Key").appendChild(pull.getOwnerDocument().createTextNode("\u2003"));
+        rejected(pull, "LOSSLESS_INPUT_UNAVAILABLE");
+    }
+
+    @Test void rejectsWsSecurityLocalAndQualifiedNamesInEveryItemSection() throws Exception {
+        for (String section : List.of("Source", "Key", "Data")) {
+            for (String name : List.of("UsernameToken", "PasswordText", "PasswordDigest", "wsse:Password",
+                    "alt:Username", "prefix:Password_Text", "wsse:Nonce", "BinarySecurityToken",
+                    "WSSE:USERname-Token", "wsse.PasswordDigest", "Password Hash", "security:SecurityToken",
+                    "{urn:fixture:wsse}Password", "AuthenticationToken", "wsse:SecurityTokenReference")) {
+                var pull = response("pull");
+                append(first(pull, TYPES, section), name, "synthetic");
+                rejected(pull, "SOURCE_DRIFT");
+            }
+        }
+    }
+
+    @Test void rejectsWsSecurityAssignmentsInValuesAndTopicUrisWithoutReturningSecrets() throws Exception {
+        for (String name : List.of("PasswordDigest", "PasswordText", "UsernameToken", "wsse:Password",
+                "wsse:Nonce", "BinarySecurityToken", "WSSE:Password_Digest")) {
+            var pull = response("pull");
+            append(first(pull, TYPES, "Data"), "Zone", name + "=synthetic");
+            rejected(pull, "SOURCE_DRIFT");
+        }
+        for (String name : List.of("PasswordText", "%50asswordDigest", "wsse%3AUsernameToken",
+                "wsse:Password", "Password+Digest", "Wsse%3aNonce", "BinarySecurityToken")) {
+            String uri = "https://camera.invalid/topics?revision=2&" + name + "=synthetic";
+            var pull = response("pull");
+            first(pull, WSNT, "Topic").setAttributeNS("http://www.w3.org/2000/xmlns/", "xmlns:t", uri);
+            rejected(pull, "SOURCE_DRIFT");
+            var capability = response("properties");
+            var segment = first(capability, TOPICS, "RuleEngine");
+            capability.getOwnerDocument().renameNode(segment, uri, "other:RuleEngine");
+            var failure = assertThrows(InputException.class, () -> EventClient.decodeEventProperties(capability));
+            assertEquals("SOURCE_DRIFT", failure.code());
+            assertFalse(failure.toString().contains("synthetic"));
+        }
+    }
+
+    @Test void ordinaryOnvifTokensAreNotAuthenticationKeys() throws Exception {
+        var pull = response("pull");
+        for (String name : List.of("VideoSourceConfigurationToken", "VideoSourceToken", "ProfileToken",
+                "PTZConfigurationToken", "AudioSourceToken", "AnalyticsConfigurationToken", "tt:ProfileToken")) {
+            append(first(pull, TYPES, "Key"), name, "ordinary");
+        }
+        var result = EventClient.decodePullMessagesV1(pull, 10);
+        assertEquals(List.of(), result.rejections());
+        assertEquals(9, result.notifications().get(0).key().size());
+        assertEquals("tt:ProfileToken", result.notifications().get(0).key().get(8).name());
+        assertEquals("\t true\n ", result.notifications().get(0).data().get(0).value());
+    }
+
     @Test void batchRejectionsUseOriginalWireIndexesAndImmutableLists() throws Exception {
         var pull = response("pull-boundaries");
         var rows = pull.getElementsByTagNameNS(WSNT, "NotificationMessage");

@@ -30,6 +30,7 @@ final class EventV1Xml {
     private static final String WSTOP = "http://docs.oasis-open.org/wsn/t-1";
     private static final String SOAP = "http://www.w3.org/2003/05/soap-envelope";
     private static final String XMLNS = "http://www.w3.org/2000/xmlns/";
+    private static final String XML_SPACE = " \t\r\n";
     private static final Set<String> DIALECTS = Set.of("http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet",
         "http://docs.oasis-open.org/wsn/t-1/TopicExpression/Concrete");
     private static final Set<String> MESSAGE_FIELDS = Set.of("UtcTime", "PropertyOperation");
@@ -42,16 +43,19 @@ final class EventV1Xml {
     private static final int MAX_IDENTITY_ITEMS = 64;
     private static final int MAX_DATA_ITEMS = 128;
     private static final Pattern NCNAME = Pattern.compile("[\\p{L}_][\\p{L}\\p{M}\\p{N}_.-]*");
-    private static final Pattern KEY_SEPARATORS = Pattern.compile("[._\\s-]");
+    private static final Pattern KEY_SEPARATORS = Pattern.compile("[._\\s\\p{Zs}-]");
     private static final Pattern CREDENTIAL_VALUE = Pattern.compile(
         "(?i)[^\\s/@:]+:[^\\s/@]*@|(?:bearer|basic)\\s+\\S|(?:password|passwd|token|secret|api[_-]?key|username)\\s*=");
     private static final Pattern ASSIGNMENT = Pattern.compile("([A-Za-z0-9._-]+)\\s*[:=]");
+    private static final Pattern FIELD_ASSIGNMENT = Pattern.compile("(?:^|[?&#;/])([^?&#;/=]+)=");
     private static final Set<String> CREDENTIAL_KEYS = Set.of("password", "passwd", "pwd", "secret", "token",
         "accesstoken", "refreshtoken", "authtoken", "authorization", "cookie", "credential", "credentials",
         "apikey", "accesskey", "secretkey", "privatekey", "username", "user", "bearer", "basic",
         "clientsecret", "xapikey", "xauthtoken", "xaccesstoken", "proxyauthorization", "setcookie",
         "apisecret", "xapitoken", "xauthkey", "sessiontoken", "idtoken", "secretaccesskey", "accesskeysecret",
-        "apitoken", "appsecret", "bearertoken");
+        "apitoken", "appsecret", "bearertoken", "usernametoken", "passwordtext", "passworddigest",
+        "passwordhash", "passphrase", "nonce", "binarysecuritytoken", "securitytoken", "securitytokenreference",
+        "authenticationtoken");
 
     private EventV1Xml() {}
 
@@ -131,13 +135,20 @@ final class EventV1Xml {
     }
 
     private static boolean credentialKey(String name) {
-        return CREDENTIAL_KEYS.contains(KEY_SEPARATORS.matcher(name.toLowerCase(Locale.ROOT)).replaceAll(""));
+        // Item names may carry a QName or an expanded name. A prefix cannot make an auth field safe.
+        int separator = Math.max(name.lastIndexOf(':'), name.lastIndexOf('}'));
+        String local = name.substring(separator + 1).toLowerCase(Locale.ROOT);
+        String key = KEY_SEPARATORS.matcher(local).replaceAll("");
+        return CREDENTIAL_KEYS.contains(key) || (key.startsWith("wsse") && CREDENTIAL_KEYS.contains(key.substring(4)));
     }
 
     private static boolean containsCredential(String value) {
         if (CREDENTIAL_VALUE.matcher(value).find()) return true;
         var assignments = ASSIGNMENT.matcher(value);
         while (assignments.find()) if (credentialKey(assignments.group(1))) return true;
+        // A decoded query key may contain spaces, e.g. Password+Digest.
+        var fields = FIELD_ASSIGNMENT.matcher(value);
+        while (fields.find()) if (credentialKey(fields.group(1))) return true;
         return false;
     }
 
@@ -147,7 +158,7 @@ final class EventV1Xml {
             throw new InputException(UNAVAILABLE);
         String raw = text(element);
         if (length(raw) > MAX_TOPIC_LENGTH) throw new InputException(OVERSIZE);
-        String[] names = raw.strip().split("/", -1);
+        String[] names = trimXmlSpace(raw).split("/", -1);
         if (names.length > MAX_SEGMENTS) throw new InputException(OVERSIZE);
         var segments = new ArrayList<TopicSegment>();
         String namespace = null;
@@ -217,14 +228,23 @@ final class EventV1Xml {
                 if ("topic".equals(attribute.getLocalName()) && !XMLNS.equals(attribute.getNamespaceURI())
                         && !WSTOP.equals(attribute.getNamespaceURI())) throw new InputException(UNAVAILABLE);
             }
-            String flag = node.getAttributeNS(WSTOP, "topic");
-            if ("true".equals(flag) || "1".equals(flag)) {
+            if (advertised(node)) {
                 var topic = boundedTopic(raw, path);
                 topics.add(topic);
                 if (bound && TOPICS.equals(topic.namespaceUri())) confirmed.add(topic.localPath());
                 else conflicts.add(topic.localPath());
             }
             for (var child : children(node)) visit(child, raw, path, bound);
+        }
+
+        private static boolean advertised(Element node) {
+            if (!node.hasAttributeNS(WSTOP, "topic")) return false;
+            // xs:boolean has no valid internal spaces. An invalid marker cannot hide a conflicting path.
+            return switch (trimXmlSpace(node.getAttributeNS(WSTOP, "topic"))) {
+                case "true", "1" -> true;
+                case "false", "0" -> false;
+                default -> throw new InputException(UNAVAILABLE);
+            };
         }
     }
 
@@ -275,7 +295,7 @@ final class EventV1Xml {
         var result = new ArrayList<Element>();
         for (Node child = parent.getFirstChild(); child != null; child = child.getNextSibling()) {
             if (child instanceof Element element) result.add(element);
-            else if (child.getNodeType() != Node.COMMENT_NODE && !child.getTextContent().isBlank())
+            else if (child.getNodeType() != Node.COMMENT_NODE && !trimXmlSpace(child.getTextContent()).isEmpty())
                 throw new InputException(UNAVAILABLE);
         }
         return result;
@@ -285,6 +305,14 @@ final class EventV1Xml {
         for (Node child = element.getFirstChild(); child != null; child = child.getNextSibling())
             if (child instanceof Element) throw new InputException(UNAVAILABLE);
         return element.getTextContent();
+    }
+
+    private static String trimXmlSpace(String value) {
+        int start = 0;
+        int end = value.length();
+        while (start < end && XML_SPACE.indexOf(value.charAt(start)) >= 0) start++;
+        while (end > start && XML_SPACE.indexOf(value.charAt(end - 1)) >= 0) end--;
+        return value.substring(start, end);
     }
 
     private static int length(String value) {

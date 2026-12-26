@@ -39,11 +39,18 @@ attribute selects the topic language. Unknown attributes on the notification,
 topic, message wrappers, Source, Key, Data or SimpleItem cannot be represented
 and produce LOSSLESS_INPUT_UNAVAILABLE. XML namespace declarations remain valid.
 
+The capability reader interprets wstop:topic as an XML Schema boolean. Only
+space, tab, CR and LF may surround true, false, 1 or 0. Conflicting declarations
+participate in alias checks regardless of order or whitespace. An absent marker
+leaves a container unadvertised. An invalid marker fails the capability response
+with LOSSLESS_INPUT_UNAVAILABLE. Notification values remain raw for the caller.
+
 Credential keys in any item section and credential-bearing topic namespaces
 produce SOURCE_DRIFT. Checks cover the resolved URI of every segment and the
-advertised capability tree. Inspecting URI escapes and normalized key names
-does not change returned wire values. VideoSourceConfigurationToken and
-VideoSourceToken remain valid identifiers.
+advertised capability tree. WS-Security fields such as UsernameToken, PasswordText
+and PasswordDigest are recognized even when qualified. Inspecting URI escapes and
+normalized key names does not change returned wire values. ProfileToken,
+VideoSourceConfigurationToken and VideoSourceToken remain valid identifiers.
 
 Create, renew, synchronize and unsubscribe require a single direct SOAP body
 response. Only a unique direct tev:SubscriptionReference/wsa:Address can supply
