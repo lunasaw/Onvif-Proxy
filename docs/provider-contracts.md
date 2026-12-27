@@ -15,3 +15,49 @@ Java 17. The existing server factories keep the single-camera fixture. Applicati
 Use `scripts/mock-contracts.sh` from this checkout to compile the sources and run CameraContract, SharedControlsContract and RecordingProviderCheck without sockets, credentials from the environment, files containing media or device processes. These tests use synthetic in-memory exchanges and providers. They cover serialized operations and observable state. The JPEG fixture is an opaque byte sequence. There is no claim of video decoding, external interoperability or load capacity.
 
 Service references are the ONVIF [network interface specifications](https://www.onvif.org/profiles/specifications/) for Device Management, Media, Media2, Imaging, PTZ, Events, Recording, Search and Replay. Only the operations and ranges described here are offered.
+
+## Event client checks
+
+Run `bash scripts/mock-contracts.sh --events` for the in-memory Events provider, queue,
+lease and client lifecycle checks. Run
+`mvn -B -pl onvif-client -am -Dtest=EventClientV1Test,EventClientLifecycleTest test`
+for the client boundary and [frozen SOAP exchanges](contracts/device-event/v1/README.md).
+The original server fixture advertises one motion-detection topic. Its optional Sequence
+and EventId do not establish stable scope across subscription changes. The independent
+SOAP inputs cover both motion topics and explicit extension scopes. Code consuming
+the new API must inspect the per-notification rejections and verify the current
+subscription's exact advertised topic. The SDK does not grant a lease or select a
+deduplication policy.
+
+A body larger than 256 KiB raises `OnvifClient.ResponseTooLargeException`, a subtype
+of the existing `IOException` with the original message. An over-limit batch raises
+`EventClient.InputException` with code `OVERSIZE`. Per-message failures use
+`LosslessPullResult.rejections()` so callers can account for failures at their original
+zero-based indexes without processing partial input. The V1 parser accepts plain
+topic paths, ONVIF ConcreteSet or WS-Topics Concrete. Only an unqualified Dialect
+attribute selects the topic language. Unknown attributes on the notification,
+topic, message wrappers, Source, Key, Data or SimpleItem cannot be represented
+and produce LOSSLESS_INPUT_UNAVAILABLE. XML namespace declarations remain valid.
+
+The capability reader interprets wstop:topic as an XML Schema boolean. Only
+space, tab, CR and LF may surround true, false, 1 or 0. Conflicting declarations
+participate in alias checks regardless of order or whitespace. An absent marker
+leaves a container unadvertised. An invalid marker fails the capability response
+with LOSSLESS_INPUT_UNAVAILABLE. Notification values remain raw for the caller.
+
+Credential keys in any item section and credential-bearing topic namespaces
+produce SOURCE_DRIFT. Checks cover the resolved URI of every segment and the
+advertised capability tree. WS-Security fields such as UsernameToken, PasswordText
+and PasswordDigest are recognized even when qualified. Inspecting URI escapes and
+normalized key names does not change returned wire values. ProfileToken,
+VideoSourceConfigurationToken and VideoSourceToken remain valid identifiers.
+
+Create, renew, synchronize and unsubscribe require a single direct SOAP body
+response. Only a unique direct tev:SubscriptionReference/wsa:Address can supply
+the endpoint. Standard subscription and renewal times come from direct
+wsnt:CurrentTime and wsnt:TerminationTime elements. Missing fields remain empty.
+[Legacy create replies](contracts/event-client-compat/v1/README.md) can supply a
+complete pair of direct Events time elements. This exception does not apply to
+renewals. Mixed namespaces, duplicate fields, foreign namesakes and complex
+field values cause a sanitized OnvifException. Prefixes may vary with the same
+namespace. A nested address in WS-Addressing metadata cannot override the endpoint.

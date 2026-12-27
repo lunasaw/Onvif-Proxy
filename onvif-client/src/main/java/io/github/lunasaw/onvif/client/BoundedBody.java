@@ -1,7 +1,6 @@
 package io.github.lunasaw.onvif.client;
 
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.net.http.HttpResponse.BodySubscriber;
 import java.nio.ByteBuffer;
 import java.util.List;
@@ -29,7 +28,7 @@ final class BoundedBody implements BodySubscriber<byte[]> {
         for (var buffer : buffers) {
             if (output.size() + (long) buffer.remaining() > limit) {
                 subscription.cancel();
-                body.completeExceptionally(new IOException("ONVIF response exceeds size limit"));
+                body.completeExceptionally(new OnvifClient.ResponseTooLargeException());
                 return;
             }
             byte[] bytes = new byte[buffer.remaining()];

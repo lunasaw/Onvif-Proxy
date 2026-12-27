@@ -18,6 +18,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -56,7 +57,23 @@ public final class OnvifClient {
         public int status() { return status; }
     }
 
-    private final HttpClient http;
+    /** The bounded body subscriber cancelled the response before returning any partial XML. */
+    public static final class ResponseTooLargeException extends IOException {
+        private static final long serialVersionUID = 1L;
+        ResponseTooLargeException() { super("ONVIF response exceeds size limit"); }
+    }
+
+    /** Internal SOAP exchange boundary. The client owns deadlines and cancellation for all peers. */
+    @FunctionalInterface
+    interface SoapExchange {
+        CompletableFuture<SoapReply> submit(URI uri, String action, String envelope, String authorization);
+    }
+
+    record SoapReply(int status, byte[] body, String challenge) {
+        @Override public String toString() { return "SoapReply[status=" + status + "]"; }
+    }
+
+    private final SoapExchange exchange;
     private final Duration timeout;
 
     public OnvifClient() { this(Duration.ofSeconds(4)); }
@@ -67,17 +84,39 @@ public final class OnvifClient {
 
     /** Explicit HTTP Digest mode. No WS-Security credentials are emitted in this mode. */
     public OnvifClient(Duration timeout, boolean digest) {
+        this(timeout, digest, null);
+    }
+
+    OnvifClient(Duration timeout, boolean digest, SoapExchange exchange) {
         this.digest = digest;
         if (timeout == null || timeout.isNegative() || timeout.isZero() || timeout.compareTo(Duration.ofSeconds(30)) > 0) {
             throw new IllegalArgumentException("Timeout must be positive and no more than 30 seconds");
         }
         this.timeout = timeout;
-        this.http = HttpClient.newBuilder()
+        this.exchange = exchange == null ? httpExchange(timeout) : exchange;
+    }
+
+    private static SoapExchange httpExchange(Duration timeout) {
+        HttpClient http = HttpClient.newBuilder()
             .connectTimeout(timeout)
             .followRedirects(HttpClient.Redirect.NEVER)
             .proxy(ProxySelector.of(null))
             .version(HttpClient.Version.HTTP_1_1)
             .build();
+        return (uri, action, envelope, authorization) -> {
+            var request = HttpRequest.newBuilder(uri).timeout(timeout)
+                .header("Content-Type", "application/soap+xml; charset=utf-8; action=\"" + action + "\"")
+                .POST(HttpRequest.BodyPublishers.ofString(envelope, StandardCharsets.UTF_8));
+            if (authorization != null) request.header("Authorization", authorization);
+            var pending = http.sendAsync(request.build(), ignored -> new BoundedBody(RESPONSE_LIMIT));
+            var reply = pending.thenApply(response -> new SoapReply(response.statusCode(), response.body(),
+                response.headers().firstValue("WWW-Authenticate").orElse("")));
+            // Cancelling a dependent stage need not cancel its source. Explicitly release the original request.
+            reply.whenComplete((result, error) -> {
+                if (reply.isCancelled()) pending.cancel(true);
+            });
+            return reply;
+        };
     }
 
     public DeviceInfo deviceInformation(URI device, Credentials credentials) throws IOException, InterruptedException {
@@ -187,16 +226,13 @@ public final class OnvifClient {
         String body = "<s:Envelope xmlns:s=\"" + SOAP + "\" xmlns:m=\"" + ns
             + "\" xmlns:tt=\"" + TYPES + "\">" + security(digest ? null : credentials, addressing)
             + "<s:Body><m:" + operation + ">" + payload + "</m:" + operation + "></s:Body></s:Envelope>";
-        var request = HttpRequest.newBuilder(controlEndpoint(uri)).timeout(timeout)
-            .header("Content-Type", "application/soap+xml; charset=utf-8; action=\"" + action + "\"")
-            .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8)).build();
-        var response = send(request);
-        if (digest && credentials != null && response.statusCode() == 401) {
-            String challenge = response.headers().firstValue("WWW-Authenticate").orElse("");
-            String header = DigestHeader.create(challenge, credentials, request.uri());
-            response = send(HttpRequest.newBuilder(request, (key, val) -> true).header("Authorization", header).build());
+        URI endpoint = controlEndpoint(uri);
+        var response = send(exchange.submit(endpoint, action, body, null));
+        if (digest && credentials != null && response.status() == 401) {
+            String header = DigestHeader.create(response.challenge(), credentials, endpoint);
+            response = send(exchange.submit(endpoint, action, body, header));
         }
-        int status = response.statusCode();
+        int status = response.status();
         if (status == 401 || status == 403) throw new OnvifException(status, "Camera authentication denied");
         if (status >= 300 && status < 400) throw new OnvifException(status, "ONVIF redirects are disabled");
         if (status != 200 && status != 400 && status != 500) throw new OnvifException(status, "Camera HTTP request failed");
@@ -241,11 +277,9 @@ public final class OnvifClient {
         catch (IllegalArgumentException ex) { throw new OnvifException(200, error); }
     }
 
-    private java.net.http.HttpResponse<byte[]> send(HttpRequest request) throws IOException, InterruptedException {
-        var future = http.sendAsync(request, ignored -> new BoundedBody(RESPONSE_LIMIT));
-        final java.net.http.HttpResponse<byte[]> response;
+    private SoapReply send(CompletableFuture<SoapReply> future) throws IOException, InterruptedException {
         try {
-            response = future.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+            return future.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
         } catch (TimeoutException error) {
             future.cancel(true);
             throw new java.net.http.HttpTimeoutException("ONVIF HTTP deadline exceeded");
@@ -256,7 +290,6 @@ public final class OnvifClient {
             if (error.getCause() instanceof IOException ioe) throw ioe;
             throw new IOException("ONVIF HTTP request failed", error.getCause());
         }
-        return response;
     }
 
     private static String security(Credentials auth, String addressing) {
