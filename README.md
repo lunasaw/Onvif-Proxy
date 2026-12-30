@@ -1,5 +1,7 @@
 # ONVIF Proxy · Java 17
 
+[独立启动与本地依赖说明](STARTUP.md)
+
 独立的 ONVIF 协议工程，参考 [onvif-go](https://github.com/0x524a/onvif-go) 的 Client / Server 分工。Java 原生实现，没有 Go 运行时、第三方 ONVIF SDK 或 Web 框架依赖。这个版本尚未接入 Voglander。
 
 | 模块 | 用途 | 工作方式 |
